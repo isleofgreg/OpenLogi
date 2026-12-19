@@ -148,6 +148,64 @@ pub async fn set_scroll_inversion_on(
     .map(|_| ())
 }
 
+/// Return the wheel to native HID reporting when its reports are currently
+/// diverted, in low resolution and keeping its inversion. `Ok(None)` when the
+/// route was already native (nothing written).
+///
+/// This is the volatile re-apply's crash recovery. A diverted route can
+/// outlive the process that diverted it (a killed agent never runs its
+/// session teardown), and then every vertical wheel event is reported into
+/// the void until something rewrites the mode. The caller must establish
+/// that no capture session of its own owns the wheel; incremental config
+/// writes keep the preserve-the-route behavior of [`desired_mode`], so they
+/// cannot steal the route from a live consumer mid-session.
+pub async fn reclaim_native_wheel_route_on(
+    shared: &SharedChannel,
+) -> Result<Option<ScrollWheelMode>, WriteError> {
+    let channel = shared.channel();
+    let index = shared.device_index();
+    let mut device = open_device(channel, index).await?;
+    let feature = open_feature::<HiResWheelFeature>(&mut device).await?;
+    let device_mode = read_device_mode(&feature).await?;
+    let Some(desired) = reclaimed_native_mode(mode_from_hidpp(device_mode)?) else {
+        return Ok(None);
+    };
+    // Edit the mode the device reported, as `change_wheel_mode_on_channel`
+    // does, so firmware-owned fields are written back unchanged.
+    let mut request = device_mode;
+    request.target = target_to_hidpp(desired.target);
+    request.resolution = resolution_to_hidpp(desired.resolution);
+    let written = feature.set_wheel_mode(request).await.map_err(|error| {
+        classify_hidpp_error(error, HidppOperation::WriteWheelMode, HiResWheelFeature::ID)
+    })?;
+    validate_applied(mode_from_hidpp(written)?, desired)?;
+    let read_back = read_mode(&feature).await?;
+    validate_applied(read_back, desired)?;
+    debug!(
+        index,
+        ?read_back,
+        "diverted wheel route reclaimed to native"
+    );
+    Ok(Some(read_back))
+}
+
+/// The mode a stale diverted route is rewritten to; `None` when the current
+/// route is already native.
+///
+/// The divert chose its own resolution (momentum scrolling diverts in high
+/// resolution), so the one found is not the wheel's native one. As the
+/// capture session's own hand-back does for a wheel it found diverted, assume
+/// low resolution, the mode a wheel scrolls in without host software: native
+/// high resolution would scroll a notch's worth per fraction. A configured
+/// resolution is written right after by the re-apply.
+fn reclaimed_native_mode(current: ScrollWheelMode) -> Option<ScrollWheelMode> {
+    (current.target == ScrollReportingTarget::Diverted).then_some(ScrollWheelMode {
+        target: ScrollReportingTarget::Native,
+        resolution: ScrollResolution::Low,
+        inverted: current.inverted,
+    })
+}
+
 async fn change_wheel_mode_on_channel(
     channel: &Arc<HidppChannel>,
     index: u8,
@@ -448,6 +506,27 @@ mod tests {
             target: ScrollReportingTarget::Diverted,
         };
         assert_eq!(desired_mode(current, None, Some(false)), current);
+    }
+
+    #[test]
+    fn stale_diverted_route_is_reclaimed_in_low_resolution_keeping_inversion() {
+        let current = ScrollWheelMode {
+            resolution: ScrollResolution::High,
+            inverted: true,
+            target: ScrollReportingTarget::Diverted,
+        };
+        assert_eq!(
+            reclaimed_native_mode(current),
+            Some(native(ScrollResolution::Low, true))
+        );
+    }
+
+    #[test]
+    fn native_route_needs_no_reclaim() {
+        assert_eq!(
+            reclaimed_native_mode(native(ScrollResolution::Low, false)),
+            None
+        );
     }
 
     #[test]

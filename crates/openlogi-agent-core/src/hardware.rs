@@ -1288,6 +1288,10 @@ pub struct VolatileMouseSettings {
     pub report_rate: Option<ReportRate>,
     /// SmartShift mode and thresholds.
     pub smartshift: Option<SmartShiftStatus>,
+    /// Hand a main wheel found diverted back to native reporting: the device
+    /// has HiResWheel and no capture session of this agent is meant to divert
+    /// it, so a divert found now was left by a process that is gone.
+    pub reclaim_wheel: bool,
 }
 
 impl VolatileMouseSettings {
@@ -1338,6 +1342,7 @@ pub(crate) fn reapply_mouse_volatile_in_background(
         dpi,
         report_rate,
         smartshift,
+        reclaim_wheel,
     } = settings;
     // Numbered only once the reapply will run: a ticket that never writes
     // would still supersede a pick already waiting for its turn.
@@ -1362,6 +1367,9 @@ pub(crate) fn reapply_mouse_volatile_in_background(
                 unit: None,
             };
             let turn = op.access.transport_turns.turn_for(&op.route);
+            if reclaim_wheel {
+                reclaim_stale_wheel_divert(&op, &turn, &capture_plans).await;
+            }
             if let Some(change) = wheel {
                 let result = timed_on_current_channel(&op, &turn, |shared| {
                     reapply_native_wheel(change, shared, &capture_plans, &op.access)
@@ -1410,6 +1418,64 @@ pub(crate) fn reapply_mouse_volatile_in_background(
             }
         });
     });
+}
+
+/// Hand a diverted main wheel back to native reporting when no capture session
+/// of this agent owns it.
+///
+/// A divert can outlive the process that made it: a killed agent never runs
+/// its session teardown, and the wheel then reports into the void until
+/// something rewrites the mode. The configured wheel write that follows
+/// cannot repair that, since it preserves the route (and is skipped entirely
+/// when neither resolution nor inversion is configured). Runs only on the
+/// volatile re-apply (startup, reconnect, wake), and only when the
+/// orchestrator found from the config that no capture session is meant to
+/// divert this wheel ([`VolatileMouseSettings::reclaim_wheel`]); as a second
+/// guard, a wheel the latest capture publication hands to its session is
+/// left alone, before and after the write, as in [`write_native_wheel_mode`].
+async fn reclaim_stale_wheel_divert(
+    op: &DeviceOp,
+    turn: &TransportTurn,
+    capture_plans: &SharedCapturePlans,
+) {
+    let index = op.route.device_index();
+    if capture_plans.borrow().diverts_main_wheel(&op.route) {
+        return;
+    }
+    let result = timed_on_current_channel(op, turn, |shared| async move {
+        if capture_plans.borrow().diverts_main_wheel(shared.route()) {
+            return Ok(None);
+        }
+        openlogi_hid::reclaim_native_wheel_route_on(&shared).await
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(mode))) => {
+            if capture_plans.borrow().diverts_main_wheel(&op.route) {
+                warn!(
+                    index,
+                    ?mode,
+                    "stale wheel divert reclaimed as capture took the wheel; smooth \
+                     scrolling may stay off until the session re-arms"
+                );
+            } else {
+                info!(
+                    index,
+                    ?mode,
+                    "wheel reports were diverted with no live consumer — restored native reporting"
+                );
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(WriteError::FeatureUnsupported { .. })) => {
+            debug!(index, "wheel route reclaim skipped — no HiResWheel feature");
+        }
+        Ok(Err(error)) => warn!(index, ?error, "stale wheel divert reclaim failed"),
+        Err(_) => warn!(
+            index,
+            "stale wheel divert reclaim timed out (device asleep or unresponsive)"
+        ),
+    }
 }
 
 /// A change to a device's native HiResWheel mode. What a variant leaves out
@@ -2454,6 +2520,85 @@ mod tests {
                 "{path:?}: a native wheel still gets the configured mode"
             );
         }
+    }
+
+    /// Wheel-mode writes a scripted mouse received while the re-apply's
+    /// stale-divert reclaim ran with its `0x2121` mode starting at `mode`
+    /// (bit 0 = diverted), the capture plan diverting the wheel when
+    /// `capture_owns`; and the mode it ends in.
+    async fn reclaim_writes(mode: u8, capture_owns: bool) -> (usize, u8) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let registry = ChannelRegistry::default();
+        let route = DeviceRoute::Direct {
+            vendor_id: 0x046d,
+            product_id: 0xb035,
+        };
+        let state = Arc::new(AtomicU8::new(mode));
+        let device_mode = Arc::clone(&state);
+        let (_shared, handle) = openlogi_device::test_support::publish_scripted_channel(
+            &registry,
+            "wheel-reclaim",
+            route.clone(),
+            move |r| {
+                let data = match (r[2], r[3] >> 4) {
+                    (0, 1) => [4, 0, 0],
+                    (0, 0) if r[4..6] == [0x21, 0x21] => [7, 0, 0],
+                    (7, 0) => [8, 0b1100, 24],
+                    (7, 1) => [device_mode.load(Ordering::SeqCst), 0, 0],
+                    (7, 2) => {
+                        device_mode.store(r[4], Ordering::SeqCst);
+                        [r[4], 0, 0]
+                    }
+                    _ => return None,
+                };
+                let mut reply = r[..4].to_vec();
+                reply.extend(data);
+                Some(reply)
+            },
+        )
+        .await;
+        let (_io, gate) = openlogi_hid::device_io_channel();
+        let access = DeviceAccess {
+            channel: Arc::new(RwLock::new(None)),
+            registry,
+            receiver_access: ReceiverAccess::default(),
+            device_io: gate,
+            transport_turns: TransportTurns::default(),
+        };
+        let op = access.op(&route);
+        let turn = access.transport_turns.turn_for(&route);
+        let (_publish, plans) =
+            tokio::sync::watch::channel(wheel_publication(&route, capture_owns));
+        reclaim_stale_wheel_divert(&op, &turn, &plans).await;
+        let writes = handle
+            .written_reports()
+            .iter()
+            .filter(|report| report[2] == 7 && report[3] >> 4 == 2)
+            .count();
+        (writes, state.load(Ordering::SeqCst))
+    }
+
+    /// A wheel left diverted by a process that is gone gets native reporting
+    /// back in low resolution, keeping its inversion bit; a native wheel and a
+    /// wheel this agent's capture session owns are not written.
+    #[tokio::test]
+    async fn reapply_reclaims_only_a_divert_no_session_owns() {
+        assert_eq!(
+            reclaim_writes(0b111, false).await,
+            (1, 0b100),
+            "stale divert reclaimed"
+        );
+        assert_eq!(
+            reclaim_writes(0b110, false).await,
+            (0, 0b110),
+            "native left alone"
+        );
+        assert_eq!(
+            reclaim_writes(0b111, true).await,
+            (0, 0b111),
+            "the session's own divert left alone"
+        );
     }
 
     #[tokio::test]

@@ -82,8 +82,8 @@ use devices::{
     config_keeps_os_layout, configured_dpi, configured_force_sensing, configured_report_rate,
     configured_wheel_mode, host_switch_links, is_hidpp_device, keeps_os_layout, main_wheel_divert,
     newly_kept_os_layouts, os_layout_appeared, pick_current, plan_disabled_keys_recovery,
-    plan_reapply, published_inventories, reconnect_follower_cookies, same_device_lifecycle,
-    saved_speed, settings_moved, stable_id, wheel_inverted,
+    plan_reapply, published_inventories, reclaims_wheel, reconnect_follower_cookies,
+    same_device_lifecycle, saved_speed, settings_moved, stable_id, wheel_inverted,
 };
 
 /// The minimal per-device facts the agent needs: the config key (binding /
@@ -1977,6 +1977,7 @@ impl Orchestrator {
             smartshift: device
                 .and_then(|d| d.effective_smartshift(&route_key))
                 .map(openlogi_hid::SmartShiftStatus::from),
+            reclaim_wheel: reclaims_wheel(&self.config, dev, self.os_mouse_hook_available),
         };
         // The saved DPI goes out with the speed write on a DPI mouse.
         let written_dpi = settings

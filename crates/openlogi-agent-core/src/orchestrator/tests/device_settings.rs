@@ -1658,3 +1658,42 @@ fn page_turns_need_pages_and_a_removed_page_falls_back_to_the_first() {
     orch.config.set_keypad_pages("keypad", page(1));
     assert_eq!(orch.keypad_page("keypad"), page(1));
 }
+
+/// The re-apply reclaims a diverted main wheel only on a `0x2121` wheel that
+/// no capture session of this agent is meant to divert, and a reclaim alone
+/// makes the re-apply worth scheduling, even with nothing configured.
+#[test]
+fn the_reapply_reclaims_a_wheel_only_no_session_is_meant_to_divert() {
+    let mut config = Config::default();
+    let wheel = Capabilities {
+        hires_wheel: true,
+        ..Capabilities::default()
+    };
+    let mut device = dev("a", 1, true);
+    device.capabilities = Some(wheel);
+    assert!(reclaims_wheel(&config, &device, true), "nothing configured");
+    assert!(
+        !crate::hardware::VolatileMouseSettings {
+            reclaim_wheel: true,
+            ..crate::hardware::VolatileMouseSettings::default()
+        }
+        .is_empty(),
+        "a reclaim alone schedules the re-apply"
+    );
+
+    config.set_smooth_wheel("a", true);
+    assert!(
+        !reclaims_wheel(&config, &device, true),
+        "the session diverts this wheel itself"
+    );
+    assert!(
+        reclaims_wheel(&config, &device, false),
+        "without the hook no session diverts it"
+    );
+
+    device.capabilities = Some(Capabilities {
+        hires_wheel: false,
+        ..wheel
+    });
+    assert!(!reclaims_wheel(&config, &device, false), "no 0x2121 wheel");
+}

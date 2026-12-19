@@ -88,6 +88,21 @@ pub(super) fn main_wheel_divert(
     })
 }
 
+/// Whether the volatile re-apply hands `dev`'s main wheel back to native
+/// reporting if it finds it diverted: the device has a `0x2121` wheel and no
+/// capture session of this agent is meant to divert it ([`main_wheel_divert`]),
+/// so a divert found was left by a process that is gone. Decided from the
+/// config, as [`configured_wheel_mode`] is, not from a capture publication
+/// that may not have caught up with the reconnect yet.
+pub(super) fn reclaims_wheel(
+    config: &Config,
+    dev: &AgentDevice,
+    os_mouse_hook_available: bool,
+) -> bool {
+    dev.capabilities.is_some_and(|caps| caps.hires_wheel)
+        && main_wheel_divert(config, dev, os_mouse_hook_available).is_none()
+}
+
 /// The configured wheel resolution and native inversion for `dev`, each
 /// `None` where the device cannot take it or nothing is configured; `None`
 /// overall while the device's capabilities are unknown.
