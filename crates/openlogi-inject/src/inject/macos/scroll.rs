@@ -34,6 +34,27 @@ const MOMENTUM_PHASE: u32 = 123; // kCGScrollWheelEventMomentumPhase
 const EVENT_TYPE: u32 = 55; // kCGSEventTypeField
 const ZOOM_EVENT_TYPE: i64 = 28; // kCGSEventZoom
 
+/// The zero-distance scroll phase a trackpad sends when fingers land, before
+/// Began (`kIOHIDEventPhaseMayBegin`).
+const SCROLL_PHASE_MAY_BEGIN: i64 = 128;
+/// `kCGMomentumScrollPhaseEnd`: tells apps that coast on their own (Xcode,
+/// some WebKit views) that no momentum follows a finished gesture.
+const MOMENTUM_PHASE_END: i64 = 3;
+
+// The companion gesture event a trackpad emits with every phased scroll
+// frame: `NSEventTypeGesture` carrying `kIOHIDEventTypeScroll`. Row swipes
+// (Reminders, Mail) recognise the swipe from this event, not from the scroll
+// event's phase alone: measured 2026-09-07 with a field-by-field replay of a
+// Magic Trackpad swipe, phased scroll frames on their own only nudge the row,
+// and with these companions it slides open. The ids are raw, undocumented
+// `CGEventField` values, stable since 10.x (the set Mac Mouse Fix drives).
+const GESTURE_EVENT_TYPE: i64 = 29; // NSEventTypeGesture
+const GESTURE_HID_TYPE: u32 = 110;
+const GESTURE_HID_TYPE_SCROLL: i64 = 6; // kIOHIDEventTypeScroll
+const GESTURE_DELTA_X: u32 = 116;
+const GESTURE_DELTA_Y: u32 = 119;
+const GESTURE_PHASE: u32 = 132;
+
 /// What a posted wheel event is to the window server.
 ///
 /// A hardware wheel zooms the screen while the keys held match Accessibility
@@ -248,10 +269,71 @@ pub(in crate::inject) fn post_gesture_scroll(delta: ScrollDelta, phase: SmoothSc
     let frames = output.frames(delta, phase);
     drop(output);
     for (delta, phase) in frames.into_iter().flatten() {
-        if let Some(event) = continuous_scroll_event(delta, Some(phase)) {
-            post_wheel_event(&event, Some(phase));
+        for (delta, phase, momentum) in trackpad_frames(delta, phase).into_iter().flatten() {
+            post_trackpad_frame(delta, phase, momentum);
         }
     }
+}
+
+/// The scroll frames — distance, scroll phase, momentum phase — a trackpad
+/// sends for one gesture frame, in order. Fingers land before they move, so
+/// a gesture opens with the zero-distance MayBegin frame the swipe
+/// recogniser expects; and a finished gesture whose last frame still carried
+/// distance reads as a flick to apps that coast on their own, so a
+/// momentum-end frame with no scroll phase follows Ended.
+fn trackpad_frames(
+    delta: QuantizedScroll,
+    phase: SmoothScrollPhase,
+) -> [Option<(QuantizedScroll, i64, i64)>; 2] {
+    let none = QuantizedScroll::default();
+    let frame = (delta, scroll_phase_value(phase), 0);
+    match phase {
+        SmoothScrollPhase::Began => [Some((none, SCROLL_PHASE_MAY_BEGIN, 0)), Some(frame)],
+        SmoothScrollPhase::Changed | SmoothScrollPhase::Cancelled => [Some(frame), None],
+        SmoothScrollPhase::Ended => [Some(frame), Some((none, 0, MOMENTUM_PHASE_END))],
+    }
+}
+
+/// Post one trackpad scroll frame and, for any scroll phase, the companion
+/// gesture event carrying the same distance.
+fn post_trackpad_frame(delta: QuantizedScroll, phase: i64, momentum: i64) {
+    if let Some(event) = trackpad_scroll_event(delta, phase, momentum) {
+        event.post(CGEventTapLocation::HID);
+    }
+    if phase != 0
+        && let Some(gesture) = gesture_companion_event(delta, phase)
+    {
+        gesture.post(CGEventTapLocation::HID);
+    }
+}
+
+/// Build (without posting) one tagged continuous pixel event with raw scroll
+/// and momentum phase values.
+fn trackpad_scroll_event(delta: QuantizedScroll, phase: i64, momentum: i64) -> Option<CGEvent> {
+    let event = continuous_scroll_event(delta, None)?;
+    event.set_integer_value_field(SCROLL_PHASE, phase);
+    event.set_integer_value_field(MOMENTUM_PHASE, momentum);
+    Some(event)
+}
+
+/// Build (without posting) the tagged `NSEventTypeGesture` scroll event a
+/// trackpad pairs with a phased scroll frame.
+fn gesture_companion_event(delta: QuantizedScroll, phase: i64) -> Option<CGEvent> {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        tracing::warn!("CGEventSource::new failed for the gesture companion");
+        return None;
+    };
+    let Ok(event) = CGEvent::new(src) else {
+        tracing::warn!("CGEvent::new failed for the gesture companion");
+        return None;
+    };
+    event.set_integer_value_field(EVENT_TYPE, GESTURE_EVENT_TYPE);
+    event.set_integer_value_field(GESTURE_HID_TYPE, GESTURE_HID_TYPE_SCROLL);
+    event.set_double_value_field(GESTURE_DELTA_X, f64::from(delta.x));
+    event.set_double_value_field(GESTURE_DELTA_Y, f64::from(delta.y));
+    event.set_integer_value_field(GESTURE_PHASE, phase);
+    tag_synthetic(&event);
+    Some(event)
 }
 
 /// The gesture stream's OS-visible state: the fractional pixel residual and
@@ -600,6 +682,72 @@ mod tests {
                 &[(0.02, Began), (0.02, Changed), (0.05, Ended)]
             ),
             [(1, Began), (0, Ended)]
+        );
+    }
+
+    /// A gesture opens with the zero-distance MayBegin frame, and a finished
+    /// one is followed by a phaseless momentum-end frame; the phase values
+    /// are the IOHID bits `kCGScrollWheelEventScrollPhase` carries.
+    #[test]
+    fn a_gesture_frame_becomes_the_frames_a_trackpad_sends() {
+        let moved = horizontal(12);
+        let none = QuantizedScroll::default();
+        let frames = |phase| {
+            trackpad_frames(moved, phase)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            frames(SmoothScrollPhase::Began),
+            [(none, SCROLL_PHASE_MAY_BEGIN, 0), (moved, 1, 0)]
+        );
+        assert_eq!(frames(SmoothScrollPhase::Changed), [(moved, 2, 0)]);
+        assert_eq!(
+            frames(SmoothScrollPhase::Ended),
+            [(moved, 4, 0), (none, 0, MOMENTUM_PHASE_END)]
+        );
+        assert_eq!(frames(SmoothScrollPhase::Cancelled), [(moved, 8, 0)]);
+    }
+
+    /// The scroll frame carries its raw phases, and the companion gesture
+    /// event the distance and phase a trackpad's would.
+    #[test]
+    fn trackpad_frames_carry_their_phases_and_a_gesture_companion() {
+        let event = trackpad_scroll_event(horizontal(-7), SCROLL_PHASE_MAY_BEGIN, 0)
+            .expect("a scroll event");
+        assert_eq!(
+            event.get_integer_value_field(SCROLL_PHASE),
+            SCROLL_PHASE_MAY_BEGIN
+        );
+        assert_eq!(
+            event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
+            -7
+        );
+        let end = trackpad_scroll_event(QuantizedScroll::default(), 0, MOMENTUM_PHASE_END)
+            .expect("a scroll event");
+        assert_eq!(end.get_integer_value_field(SCROLL_PHASE), 0);
+        assert_eq!(
+            end.get_integer_value_field(MOMENTUM_PHASE),
+            MOMENTUM_PHASE_END
+        );
+
+        let gesture =
+            gesture_companion_event(QuantizedScroll { x: -7, y: 3 }, 2).expect("a gesture event");
+        assert_eq!(
+            gesture.get_integer_value_field(EVENT_TYPE),
+            GESTURE_EVENT_TYPE
+        );
+        assert_eq!(
+            gesture.get_integer_value_field(GESTURE_HID_TYPE),
+            GESTURE_HID_TYPE_SCROLL
+        );
+        assert!((gesture.get_double_value_field(GESTURE_DELTA_X) + 7.0).abs() < f64::EPSILON);
+        assert!((gesture.get_double_value_field(GESTURE_DELTA_Y) - 3.0).abs() < f64::EPSILON);
+        assert_eq!(gesture.get_integer_value_field(GESTURE_PHASE), 2);
+        assert_eq!(
+            gesture.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
+            crate::SYNTHETIC_EVENT_USER_DATA
         );
     }
 

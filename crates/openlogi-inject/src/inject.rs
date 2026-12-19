@@ -1109,7 +1109,9 @@ pub fn post_phased_scroll(delta: ScrollDelta, phase: SmoothScrollPhase) {
 /// Synthesise one frame of a trackpad-style scroll gesture.
 ///
 /// On macOS the frame is a continuous pixel event stamped with its scroll
-/// phase, so the stream reads as a two-finger swipe: swipe actions (row
+/// phase and paired with the gesture event a trackpad sends beside it (the
+/// stream opening with a trackpad's MayBegin frame and ending with a
+/// momentum-end frame), so it reads as a two-finger swipe: swipe actions (row
 /// swipes in Reminders and Mail, Finder's column swipes) respond to it, where
 /// the phaseless wheel output of [`post_smooth_scroll`] only scrolls. The
 /// OS-visible gesture opens on the first frame that quantizes to a distance,
