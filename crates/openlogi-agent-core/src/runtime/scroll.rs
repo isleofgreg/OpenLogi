@@ -81,6 +81,30 @@ const PULSE_TAIL_RATIO: f64 = 3.0;
 /// the newest pulse past this (see [`ActiveMotion::add_tick`]), keeping frame
 /// evaluation O(1)-ish.
 const MAX_PULSES: usize = 64;
+/// How long the OS acceleration baked into pre-accelerated input takes to
+/// decay after the wheel changes direction. Measured on macOS 15.7 with an
+/// MX Master 4: a flip 68 ms after the opposing stream arrived with its
+/// first tick 14× the cold-start magnitude, while flips ≥ 435 ms after it
+/// started cold like every from-rest burst.
+const REVERSAL_COOLDOWN: Duration = Duration::from_millis(400);
+/// Raw opposing distance (in the input's own units) a flip must accumulate
+/// before the tracked direction changes. Free-spin wheels jitter a fraction
+/// of a tick backwards at the end of a flick; below this floor the opposing
+/// ticks are attenuated but the resumed main direction stays untouched.
+const REVERSAL_COMMIT: f64 = 0.5;
+/// Per-tick line magnitude above which a corrective burst is compressed.
+/// The OS acceleration curve reaches ~8 lines per tick within half a second
+/// even from a cold start; that speed reads as intended travel when the
+/// direction is sustained but as overshoot when it follows a reversal
+/// (measured 2026-08-29: physically identical bursts were flagged as
+/// overshoot only in the reversal context).
+const REVERSAL_KNEE: f64 = 3.0;
+/// Compression slope above [`REVERSAL_KNEE`] at the moment of the flip.
+const REVERSAL_KNEE_RATIO: f64 = 4.0;
+/// How long after the first opposing tick the corrective compression takes
+/// to fade back to unity, so a reversal that turns into sustained scrolling
+/// regains full throughput.
+const REVERSAL_RECOVERY: Duration = Duration::from_millis(2000);
 
 /// Normalized two-phase pulse: a damped-force head (`u − 1 + e^(−u)`) blending
 /// C¹-continuously into an exponential viscous tail at one part head to
@@ -132,6 +156,11 @@ pub(crate) struct MotionTuning {
     /// it back out, so sensitivity scales distance only and never how fast
     /// the wheel appears to turn.
     pub(crate) distance_scale: WheelDelta,
+    /// Whether the source's distances already carry an OS acceleration curve
+    /// keyed on unsigned wheel speed. Such input stays hot across a quick
+    /// direction flip, so opposing ticks get a cold start re-imposed via
+    /// [`ReversalCooldown`].
+    pub(crate) preaccelerated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -395,6 +424,195 @@ impl Pulse {
 
     fn is_complete_at(&self, at: Instant) -> bool {
         at >= self.ends_at()
+    }
+}
+
+/// The two instants a reversal is measured from.
+#[derive(Clone, Copy)]
+struct Flip {
+    /// Last tick of the direction scrolled away from: the cooldown ramp's
+    /// reference.
+    departed_at: Instant,
+    /// The flip's first opposing tick: the corrective burst's own age, from
+    /// which the knee compression fades.
+    started_at: Instant,
+}
+
+/// A run of ticks in one direction that has not yet crossed
+/// [`REVERSAL_COMMIT`]: against the committed direction, or either way while
+/// none is committed.
+#[derive(Clone, Copy)]
+struct PendingFlip {
+    /// Sign of the run.
+    sign: i8,
+    /// The flip it would commit, or `None` when there is no warm direction
+    /// to depart from, leaving nothing to cool.
+    flip: Option<Flip>,
+    /// The run's raw distance so far.
+    distance: f64,
+    /// Arrival of the run's latest tick. A run that stops for a full
+    /// [`REVERSAL_COOLDOWN`] was jitter, and is dropped.
+    last_at: Instant,
+}
+
+/// One axis of cold-start attenuation for quick direction reversals of
+/// pre-accelerated input.
+///
+/// The OS acceleration baked into such input is keyed on unsigned wheel
+/// speed, so the first ticks after a fast flip arrive as hot as the stream
+/// they interrupt instead of ramping from rest — amplified by the step
+/// multiplier, that is felt as reversal overshoot. Scaling an opposing tick
+/// by the time elapsed since the departed direction's last tick, relative to
+/// [`REVERSAL_COOLDOWN`], reproduces the measured cold-start ramp on quick
+/// flips and leaves leisurely reversals (which arrive cold anyway) exactly
+/// unscaled.
+#[derive(Default)]
+struct ReversalCooldown {
+    /// Sign of the committed scroll direction; `0` while none is: before
+    /// any input, and again once the axis has gone cold.
+    dir: i8,
+    /// Arrival of the committed direction's most recent tick; `None` while
+    /// no direction is committed. The axis goes cold when this is a full
+    /// [`REVERSAL_COOLDOWN`] old, however busy the source's other axis has
+    /// been meanwhile: sub-commit jitter back the other way is not
+    /// scrolling, so it never refreshes this.
+    last_at: Option<Instant>,
+    /// A committed reversal still within [`REVERSAL_RECOVERY`]. It is kept
+    /// apart from `pending`, so a sub-commit tick back the old way during the
+    /// recovery cannot discard it.
+    recovering: Option<Flip>,
+    /// Ticks that have not yet committed a direction.
+    pending: Option<PendingFlip>,
+}
+
+impl ReversalCooldown {
+    /// Scale one tick of a reversal in progress: the cooldown ramp re-imposes
+    /// a cold start relative to the departed direction's last tick (the OS
+    /// acceleration stays hot across a quick flip), and the knee compression
+    /// tames the corrective burst's peak speed, fading out over
+    /// [`REVERSAL_RECOVERY`] from the burst's first opposing tick.
+    fn rescale(value: f64, flip: Flip, at: Instant) -> f64 {
+        let ramp = (at.saturating_duration_since(flip.departed_at).as_secs_f64()
+            / REVERSAL_COOLDOWN.as_secs_f64())
+        .min(1.0);
+        let recovery = (at.saturating_duration_since(flip.started_at).as_secs_f64()
+            / REVERSAL_RECOVERY.as_secs_f64())
+        .min(1.0);
+        let magnitude = value.abs() * ramp;
+        let compressed = if magnitude > REVERSAL_KNEE {
+            REVERSAL_KNEE + (magnitude - REVERSAL_KNEE) / REVERSAL_KNEE_RATIO
+        } else {
+            magnitude
+        };
+        value.signum() * (compressed + (magnitude - compressed) * recovery)
+    }
+
+    fn attenuate(&mut self, value: f64, at: Instant) -> f64 {
+        if value == 0.0 {
+            return value;
+        }
+        let cold = |last: Instant| at.saturating_duration_since(last) >= REVERSAL_COOLDOWN;
+        if self.last_at.is_some_and(cold) {
+            // Cold axis: the departed direction's acceleration has decayed
+            // and any flip is over, so the axis is uncommitted again, as
+            // before any input, and this tick starts exactly unscaled. A
+            // flip still under way keeps its distance, though not its warm
+            // references, so a slow flip still commits.
+            self.dir = 0;
+            self.last_at = None;
+            self.recovering = None;
+            if let Some(pending) = &mut self.pending {
+                pending.flip = None;
+            }
+        }
+        if self.pending.is_some_and(|pending| cold(pending.last_at)) {
+            self.pending = None;
+        }
+        let sign: i8 = if value > 0.0 { 1 } else { -1 };
+        if sign == self.dir {
+            self.last_at = Some(at);
+            // Opposing ticks that never committed were free-spin jitter, and
+            // the main direction resumed: drop them. A committed reversal
+            // still recovering keeps rescaling until its compression has
+            // fully faded.
+            self.pending = None;
+            return match self.recovering {
+                Some(flip) if at.saturating_duration_since(flip.started_at) < REVERSAL_RECOVERY => {
+                    Self::rescale(value, flip, at)
+                }
+                _ => {
+                    self.recovering = None;
+                    value
+                }
+            };
+        }
+        // Opposing tick, or any tick while no direction is committed: it
+        // takes the direction only once its run crosses the commit floor, so
+        // jitter never does. Keep the run's references, or start a fresh run
+        // from the departed direction's last arrival, if there is one.
+        if self.pending.is_some_and(|pending| pending.sign != sign) {
+            self.pending = None;
+        }
+        let departed_at = self.last_at;
+        let pending = self.pending.get_or_insert_with(|| PendingFlip {
+            sign,
+            flip: departed_at.map(|departed_at| Flip {
+                departed_at,
+                started_at: at,
+            }),
+            distance: 0.0,
+            last_at: at,
+        });
+        pending.distance += value.abs();
+        pending.last_at = at;
+        let flip = pending.flip;
+        if pending.distance >= REVERSAL_COMMIT {
+            self.dir = sign;
+            self.last_at = Some(at);
+            self.recovering = flip;
+            self.pending = None;
+        }
+        flip.map_or(value, |flip| Self::rescale(value, flip, at))
+    }
+}
+
+/// Both axes' reversal state for one source, kept apart from its pulses: a
+/// pulse can finish well inside [`REVERSAL_COOLDOWN`] (the 80 ms minimum
+/// and the 360 ms default both do), and an opposing tick arriving after the
+/// animation ended but while the OS curve is still hot must still be cooled.
+/// Each axis starts fresh once it has gone a full cooldown without a tick in
+/// its committed direction — by then any flip is cold, which is exactly
+/// unscaled — and the entry is dropped once the whole source has gone that
+/// long without any tick.
+#[derive(Default)]
+struct SourceCooldown {
+    x: ReversalCooldown,
+    y: ReversalCooldown,
+    last_tick: Option<Instant>,
+}
+
+impl SourceCooldown {
+    fn attenuate(&mut self, impulse: WheelDelta, at: Instant) -> WheelDelta {
+        self.last_tick = Some(at);
+        let cooled = WheelDelta {
+            x: self.x.attenuate(impulse.x, at),
+            y: self.y.attenuate(impulse.y, at),
+        };
+        if cooled != impulse {
+            tracing::trace!(
+                raw_x = impulse.x,
+                raw_y = impulse.y,
+                cooled_x = cooled.x,
+                cooled_y = cooled.y,
+                "reversal cooldown attenuated a tick"
+            );
+        }
+        cooled
+    }
+
+    fn is_expired(&self, at: Instant) -> bool {
+        self.last_tick
+            .is_none_or(|last| at.saturating_duration_since(last) >= REVERSAL_COOLDOWN)
     }
 }
 
@@ -769,6 +987,9 @@ struct ScrollEngine {
     /// idle window closes. Disjoint from `active`: smoothing on or off decides
     /// which map a source can enter, and a preference change cancels both.
     phased: HashMap<ScrollSource, Instant>,
+    /// Reversal state of pre-accelerated sources; outlives `active` entries
+    /// (see [`SourceCooldown`]).
+    cooldowns: HashMap<ScrollSource, SourceCooldown>,
     output: OutputStream,
     /// Smoothed main wheels under momentum scrolling, each with its device's
     /// settings, its free-spin detector and, while it glides, its glide.
@@ -1289,6 +1510,7 @@ impl ScrollEngine {
         tuning: MotionTuning,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
+        let impulse = self.cooled(&source, impulse, at, tuning);
         let pixels = self.pixels_for(&source);
         // Momentum scrolling's wheel steps crisply; every other wheel eases
         // through the pulse model.
@@ -1343,6 +1565,43 @@ impl ScrollEngine {
         self.end_idle_phased(at, emit);
         self.output.progress(impulse, true, emit);
         self.phased.insert(source, at + PHASED_IDLE);
+    }
+
+    /// Attenuate quick direction reversals of pre-accelerated input; raw
+    /// sources pass through untouched. Expired state is dropped on the way
+    /// so the map only ever holds sources that ticked within one cooldown.
+    ///
+    /// The cooldown's thresholds are in the OS's own line units, so any
+    /// queue-side sensitivity is divided out before it sees the tick and
+    /// re-applied to the result: a jitter commits, and a burst is
+    /// compressed, at the same physical motion whatever the sensitivity.
+    fn cooled(
+        &mut self,
+        source: &ScrollSource,
+        impulse: WheelDelta,
+        at: Instant,
+        tuning: MotionTuning,
+    ) -> WheelDelta {
+        self.cooldowns
+            .retain(|_, cooldown| !cooldown.is_expired(at));
+        if !tuning.preaccelerated {
+            return impulse;
+        }
+        let scale = tuning.distance_scale;
+        let native = WheelDelta {
+            x: impulse.x / scale.x,
+            y: impulse.y / scale.y,
+        };
+        let cooled = self
+            .cooldowns
+            .entry(source.clone())
+            .or_default()
+            .attenuate(native, at);
+        if cooled == native {
+            impulse
+        } else {
+            cooled.scale_axes(scale)
+        }
     }
 
     fn advance_due(&mut self, at: Instant, emit: &mut impl FnMut(ScrollFrame)) {
@@ -1414,6 +1673,7 @@ impl ScrollEngine {
         emit: &mut impl FnMut(ScrollFrame),
     ) {
         self.wheels.retain(|source, _| !cancelled(source));
+        self.cooldowns.retain(|source, _| !cancelled(source));
         let before = (self.active.len(), self.phased.len());
         self.active.retain(|source, _| !cancelled(source));
         self.phased.retain(|source, _| !cancelled(source));
@@ -1425,6 +1685,7 @@ impl ScrollEngine {
 
     fn cancel_all(&mut self, emit: &mut impl FnMut(ScrollFrame)) {
         self.wheels.clear();
+        self.cooldowns.clear();
         self.active.clear();
         self.phased.clear();
         self.output.cancel(emit);

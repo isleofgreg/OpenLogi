@@ -42,6 +42,16 @@ fn tuning(step: f64, duration_ms: u64, max_gain: f64) -> MotionTuning {
         duration: Duration::from_millis(duration_ms),
         max_gain,
         distance_scale: WheelDelta::UNIT,
+        preaccelerated: false,
+    }
+}
+
+/// Step 1×, pre-accelerated input: gain stays off (as the worker forces on
+/// that path) and quick reversals cool down.
+fn preaccelerated() -> MotionTuning {
+    MotionTuning {
+        preaccelerated: true,
+        ..tuning(1.0, 100, 1.0)
     }
 }
 
@@ -2770,6 +2780,455 @@ fn acceleration_windows_are_kept_per_axis() {
 }
 
 #[test]
+fn reversal_cooldown_scales_by_time_since_the_departed_direction() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    // First input commits a direction unscaled.
+    assert!((cooldown.attenuate(-5.0, at(0)) + 5.0).abs() < EPSILON);
+    // A flip 68 ms later (the measured hot case) passes 68/400 of its value.
+    assert!((cooldown.attenuate(4.0, at(68)) - 4.0 * 0.17).abs() < EPSILON);
+    // The committed new direction keeps ramping against the same reference
+    // (2.0 stays below the knee, so only the ramp scales it).
+    assert!((cooldown.attenuate(4.0, at(200)) - 4.0 * 0.5).abs() < EPSILON);
+    // Once the ramp elapses only the knee compression remains, fading with
+    // the corrective burst's age (332 ms of the 2000 ms recovery).
+    let compressed = 3.25 + (4.0 - 3.25) * (332.0 / 2000.0);
+    assert!((cooldown.attenuate(4.0, at(400)) - compressed).abs() < EPSILON);
+    // Ticks under a cooldown apart keep the axis warm, so the recovery
+    // window, not a cold restart, decides when the compression ends: still
+    // fading late in the window (1832 ms of 2000)…
+    for millis in [700, 1000, 1300, 1600] {
+        cooldown.attenuate(4.0, at(millis));
+    }
+    let fading = 3.25 + (4.0 - 3.25) * (1832.0 / 2000.0);
+    assert!((cooldown.attenuate(4.0, at(1900)) - fading).abs() < EPSILON);
+    // …and unscaled once the corrective burst is a full recovery old.
+    assert!((cooldown.attenuate(4.0, at(2068)) - 4.0).abs() < EPSILON);
+}
+
+#[test]
+fn jitter_during_a_committed_reversal_keeps_its_recovery() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut steady = ReversalCooldown::default();
+    let mut jittered = ReversalCooldown::default();
+    for cooldown in [&mut steady, &mut jittered] {
+        cooldown.attenuate(8.0, at(0));
+        cooldown.attenuate(-8.0, at(40));
+    }
+    // A sub-commit tick back the old way is itself cooled, but the corrective
+    // direction resuming must still ramp from the original flip.
+    jittered.attenuate(0.2, at(60));
+    let expected = steady.attenuate(-8.0, at(80));
+    assert!((expected + 8.0 * 0.2).abs() < EPSILON, "{expected}");
+    let resumed = jittered.attenuate(-8.0, at(80));
+    assert!(
+        (resumed - expected).abs() < EPSILON,
+        "{resumed} vs {expected}"
+    );
+}
+
+#[test]
+fn jitter_does_not_keep_the_departed_direction_warm() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(-5.0, at(0));
+    // Free-spin jitter at the end of the flick is cooled, but it is not
+    // scrolling: it must not extend the departed direction's window.
+    assert!((cooldown.attenuate(0.2, at(50)) - 0.2 * 0.125).abs() < EPSILON);
+    // 420 ms after the departed direction's last tick the flip is cold, so
+    // it starts fresh: neither ramped nor knee-compressed, and nor is the
+    // burst that follows.
+    let flip = cooldown.attenuate(8.0, at(420));
+    assert!((flip - 8.0).abs() < EPSILON, "{flip}");
+    let burst = cooldown.attenuate(8.0, at(500));
+    assert!((burst - 8.0).abs() < EPSILON, "{burst}");
+}
+
+#[test]
+fn jitter_on_a_cold_axis_cannot_take_the_direction() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(-5.0, at(0));
+    cooldown.attenuate(0.2, at(300));
+    // The departed direction goes cold under this tick, which passes whole,
+    // but 0.4 of jitter in all is still below the commit floor…
+    assert!((cooldown.attenuate(0.2, at(420)) - 0.2).abs() < EPSILON);
+    // …so the main direction resuming is not a reversal.
+    for millis in [440, 520] {
+        let resumed = cooldown.attenuate(-8.0, at(millis));
+        assert!((resumed + 8.0).abs() < EPSILON, "{millis} ms: {resumed}");
+    }
+
+    // Likewise for jitter that outlasts a committed reversal's warm axis:
+    // the corrective direction resuming after it starts fresh.
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(8.0, at(0));
+    cooldown.attenuate(-8.0, at(40));
+    cooldown.attenuate(0.1, at(300));
+    cooldown.attenuate(0.1, at(450));
+    let resumed = cooldown.attenuate(-8.0, at(470));
+    assert!((resumed + 8.0).abs() < EPSILON, "{resumed}");
+}
+
+#[test]
+fn a_slow_flip_keeps_its_distance_when_the_departed_direction_goes_cold() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(-5.0, at(0));
+    assert!((cooldown.attenuate(0.3, at(300)) - 0.3 * 0.75).abs() < EPSILON);
+    // The departed direction is cold by now, so this tick passes whole, and
+    // with the first one it crosses the commit floor: the flip is committed,
+    // fresh, with nothing left to recover from…
+    assert!((cooldown.attenuate(0.3, at(420)) - 0.3).abs() < EPSILON);
+    // …so a counter-tick is jitter against the new direction, and the burst
+    // that follows runs unscaled.
+    assert!((cooldown.attenuate(-0.1, at(440)) + 0.1 * 0.05).abs() < EPSILON);
+    for millis in [460, 540] {
+        let burst = cooldown.attenuate(8.0, at(millis));
+        assert!((burst - 8.0).abs() < EPSILON, "{millis} ms: {burst}");
+    }
+}
+
+#[test]
+fn opposing_ticks_a_cooldown_apart_do_not_add_up_to_a_flip() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(-5.0, at(0));
+    // Stray ticks seconds apart are each jitter on their own: together they
+    // cross the commit floor, but they never take the direction…
+    assert!((cooldown.attenuate(0.3, at(500)) - 0.3).abs() < EPSILON);
+    assert!((cooldown.attenuate(0.3, at(5000)) - 0.3).abs() < EPSILON);
+    // …so the main direction resuming right after is not a reversal.
+    let resumed = cooldown.attenuate(-8.0, at(5020));
+    assert!((resumed + 8.0).abs() < EPSILON, "{resumed}");
+}
+
+#[test]
+fn a_cold_axis_has_no_direction_to_reverse() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    cooldown.attenuate(-5.0, at(0));
+    // Once the axis is cold, ticks either way below the commit floor pass
+    // whole, and a sub-commit tick the old way does not revive the old
+    // direction for the burst after it to reverse.
+    assert!((cooldown.attenuate(0.3, at(500)) - 0.3).abs() < EPSILON);
+    assert!((cooldown.attenuate(-0.1, at(520)) + 0.1).abs() < EPSILON);
+    for millis in [540, 620] {
+        let burst = cooldown.attenuate(8.0, at(millis));
+        assert!((burst - 8.0).abs() < EPSILON, "{millis} ms: {burst}");
+    }
+}
+
+#[test]
+fn reversal_compression_tames_the_corrective_burst_and_fades() {
+    const EPSILON: f64 = 1.0e-9;
+    let base = Instant::now();
+    let at = |millis| base + Duration::from_millis(millis);
+    let mut cooldown = ReversalCooldown::default();
+    assert!((cooldown.attenuate(-5.0, at(0)) + 5.0).abs() < EPSILON);
+    // A flip 300 ms later is still on the ramp (3/4) and fully compressed:
+    // 8 × 0.75 = 6 lines → 3 + 3/4 at the burst's start.
+    assert!((cooldown.attenuate(8.0, at(300)) - 3.75).abs() < EPSILON);
+    // The burst keeps the axis warm. Past the ramp it is still compressed
+    // above the knee (8 → 3 + 5/4), and halfway through recovery the
+    // compression has faded halfway.
+    for millis in (400..1300).step_by(100) {
+        cooldown.attenuate(8.0, at(millis));
+    }
+    assert!((cooldown.attenuate(8.0, at(1300)) - (4.25 + 3.75 * 0.5)).abs() < EPSILON);
+    // Past recovery the burst runs at full magnitude again.
+    for millis in (1400..2300).step_by(100) {
+        cooldown.attenuate(8.0, at(millis));
+    }
+    assert!((cooldown.attenuate(8.0, at(2300)) - 8.0).abs() < EPSILON);
+}
+
+#[test]
+fn quick_reversal_of_preaccelerated_input_restarts_cold() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // Hot downward stream, then an opposing tick 40 ms after its last tick:
+    // the reversal passes only 40/400 of its pre-accelerated magnitude.
+    for (millis, delta) in [(0, -5.0), (50, -5.0), (90, 5.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(300), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -5.0 - 5.0 + 0.5));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn leisurely_reversal_starts_fresh_and_unscaled() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // The opposing tick arrives a full cooldown after the departed
+    // direction's last tick: the OS curve is cold again, the source's
+    // reversal state has expired, and the tick passes whole — not even the
+    // knee compression applies to a flip that is not a corrective flick.
+    for (millis, delta) in [(0, -5.0), (50, -5.0), (460, 5.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(700), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -10.0 + 5.0));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn end_of_flick_jitter_does_not_turn_the_resumed_scroll_into_a_reversal() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // Two jitter ticks back up, the second a full cooldown after the
+    // flick: it passes whole, and the downward scroll resuming 20 ms later
+    // is not cooled as a flip away from it.
+    for (millis, delta) in [(0, -5.0), (300, 0.2), (420, 0.2), (440, -8.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(900), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -5.0 + 0.15 + 0.2 - 8.0));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn a_slow_flip_that_commits_after_the_cooldown_starts_fresh() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // The opposing run starts warm and commits once the departed direction
+    // is cold: the counter-tick after it is jitter, and the burst is whole.
+    for (millis, delta) in [(0, -5.0), (300, 0.3), (420, 0.3), (440, -0.1), (460, 8.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(900), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(
+        cumulative(&frames),
+        wheel(0.0, -5.0 + 0.225 + 0.3 - 0.005 + 8.0),
+    );
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn the_other_axis_does_not_change_how_a_cold_axis_restarts() {
+    // The same vertical input, with and without a horizontal tick keeping
+    // the source alive while the vertical axis goes cold: either way the
+    // vertical axis restarts uncommitted, and the burst passes whole.
+    let vertical = [(0, -5.0), (500, 0.3), (520, -0.1), (540, 8.0)];
+    for horizontal in [None, Some((300, 1.0))] {
+        let base = Instant::now();
+        let mut engine = ScrollEngine::default();
+        let mut frames = Vec::new();
+        let mut ticks: Vec<_> = vertical
+            .iter()
+            .map(|&(millis, delta)| (millis, wheel(0.0, delta)))
+            .chain(horizontal.map(|(millis, delta)| (millis, wheel(delta, 0.0))))
+            .collect();
+        ticks.sort_by_key(|&(millis, _)| millis);
+        for (millis, delta) in ticks {
+            engine.impulse(
+                source(),
+                delta,
+                base + Duration::from_millis(millis),
+                preaccelerated(),
+                &mut |frame| frames.push(frame),
+            );
+        }
+        engine.advance_due(base + Duration::from_millis(1000), &mut |frame| {
+            frames.push(frame);
+        });
+        let x = horizontal.map_or(0.0, |(_, delta)| delta);
+        assert_delta(cumulative(&frames), wheel(x, -5.0 + 0.3 - 0.1 + 8.0));
+        assert!(engine.active.is_empty());
+    }
+}
+
+#[test]
+fn reversal_cooldown_outlives_a_finished_animation() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // A 100 ms pulse finishes long before the 400 ms cooldown does. The
+    // source is retired at the frame that completes it, yet an opposing tick
+    // 168 ms after the departed direction's last tick still ramps: it passes
+    // 168/400 of its magnitude (below the knee, so the ramp alone applies).
+    for (millis, delta) in [(0, -5.0), (50, -5.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(200), &mut |frame| {
+        frames.push(frame);
+    });
+    assert!(engine.active.is_empty(), "animation finished and retired");
+    engine.impulse(
+        source(),
+        wheel(0.0, 4.0),
+        base + Duration::from_millis(218),
+        preaccelerated(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + Duration::from_millis(400), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -10.0 + 4.0 * 0.42));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn free_spin_jitter_never_scales_the_resumed_direction() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // A sub-commit opposing jitter tick is itself attenuated (0.2 × 30/400)
+    // but must not cool the main direction when it resumes.
+    for (millis, delta) in [(0, -5.0), (50, -5.0), (80, 0.2), (120, -5.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(400), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -15.0 + 0.2 * 0.075));
+    assert!(engine.active.is_empty());
+}
+
+/// Pre-accelerated OS-hook input at vertical sensitivity 28: each line is
+/// queued as two.
+fn preaccelerated_at_double_sensitivity() -> MotionTuning {
+    MotionTuning {
+        distance_scale: wheel(1.0, 2.0),
+        ..preaccelerated()
+    }
+}
+
+#[test]
+fn sensitivity_never_turns_jitter_into_a_reversal() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // A 0.3-line backward jitter arrives as 0.6 at double sensitivity. It is
+    // still below the commit floor in the wheel's own lines, so the resumed
+    // main direction passes whole instead of cooling to 40/400 of itself.
+    for (millis, delta) in [(0, -10.0), (50, -10.0), (80, 0.6), (120, -10.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated_at_double_sensitivity(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(400), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -30.0 + 0.6 * 0.075));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn reversal_knee_compresses_the_same_motion_at_any_sensitivity() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // The flip from `reversal_compression_tames_the_corrective_burst_and_fades`
+    // at double sensitivity: 8 lines × 3/4 ramp = 6 → 3.75 at the knee, then
+    // doubled, rather than knee-compressing the doubled 12 to 5.25.
+    for (millis, delta) in [(0, -10.0), (100, -10.0), (400, 16.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            preaccelerated_at_double_sensitivity(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(700), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, -20.0 + 3.75 * 2.0));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn raw_input_reverses_without_attenuation() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // Non-pre-accelerated sources (HID++ divert, other platforms) keep the
+    // exact conserve-net-distance reversal semantics.
+    for (millis, delta) in [(0, -5.0), (8, 5.0)] {
+        engine.impulse(
+            source(),
+            wheel(0.0, delta),
+            base + Duration::from_millis(millis),
+            neutral(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(300), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(0.0, 0.0));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
 fn sensitivity_scales_distance_but_not_acceleration() {
     // An OS hook at sensitivity 100 queues each notch as 100/14 lines.
     let scale = 100.0 / 14.0;
@@ -2807,5 +3266,38 @@ fn sensitivity_scales_distance_but_not_acceleration() {
         frames.push(frame);
     });
     assert_delta(cumulative(&frames), wheel(0.0, scale * 169.0 / 14.0));
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn another_axis_never_keeps_a_cold_reversal_hot() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    // Scroll down, then sideways for longer than a cooldown, then flip the
+    // vertical direction with a big tick. The horizontal ticks keep the
+    // source alive, but the vertical axis has been quiet for 550 ms, so the
+    // flip is cold and must pass whole rather than knee-compressed to 4.25.
+    let ticks = [
+        (0, wheel(0.0, -5.0)),
+        (50, wheel(0.0, -5.0)),
+        (150, wheel(1.0, 0.0)),
+        (300, wheel(1.0, 0.0)),
+        (450, wheel(1.0, 0.0)),
+        (600, wheel(0.0, 8.0)),
+    ];
+    for (millis, delta) in ticks {
+        engine.impulse(
+            source(),
+            delta,
+            base + Duration::from_millis(millis),
+            preaccelerated(),
+            &mut |frame| frames.push(frame),
+        );
+    }
+    engine.advance_due(base + Duration::from_millis(900), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(3.0, -5.0 - 5.0 + 8.0));
     assert!(engine.active.is_empty());
 }
