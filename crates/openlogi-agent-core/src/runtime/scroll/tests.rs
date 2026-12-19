@@ -3730,3 +3730,29 @@ fn a_queued_gesture_tick_after_the_hold_starts_a_new_gesture() {
     assert_delta(cumulative(&frames), wheel(2.0, 0.0));
     assert!(engine.active.is_empty());
 }
+
+/// Scrolling with a wheel-hold button held is a source of its own: once the
+/// main wheel has reported under momentum scrolling, held horizontal ticks
+/// still ease their whole distance instead of stepping in the main wheel's
+/// pixels.
+#[test]
+fn held_wheel_scrolling_keeps_out_of_the_main_wheels_momentum() {
+    let base = Instant::now();
+    let mut engine = momentum_engine();
+    let mut frames = Vec::new();
+    let main = hidpp_source("mouse-a", 1);
+    let held = ScrollSource::Hidpp(HidppSessionId::with_epoch("mouse-a", 1), HidppWheel::Held);
+    engine.wheel_impulse(main.clone(), wheel(0.0, 1.0), 1.0, base, &mut |_| {});
+    assert!(engine.pixels_for(&main).is_some());
+    assert!(engine.pixels_for(&held).is_none());
+
+    let at = base + Duration::from_millis(500);
+    engine.advance_due(at, &mut |_| {});
+    engine.impulse(held, wheel(1.0, 0.0), at, neutral(), &mut |frame| {
+        frames.push(frame);
+    });
+    engine.advance_due(at + Duration::from_secs(1), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(1.0, 0.0));
+}

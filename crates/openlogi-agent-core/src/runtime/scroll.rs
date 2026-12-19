@@ -440,11 +440,15 @@ enum ScrollSource {
 /// Which wheel of a HID++ capture session a motion belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HidppWheel {
-    /// The main wheel: diverted by its Smooth wheel switch, or turned while a
-    /// wheel-hold button is held.
+    /// The main wheel, diverted by its Smooth wheel switch.
     Main,
     /// The horizontal thumb wheel.
     Thumb,
+    /// The main wheel turned while a wheel-hold button is held: horizontal
+    /// scrolling with motion of its own, so it shares neither the main
+    /// wheel's momentum (which would step it crisply in pixels once the main
+    /// wheel had reported) nor the thumb wheel's gesture stream.
+    Held,
 }
 
 impl ScrollSource {

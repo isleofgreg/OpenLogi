@@ -351,7 +351,7 @@ impl InputDispatcher {
         match binding.wheel() {
             HeldWheel::HorizontalScroll => self.outputs.post_scroll(
                 session,
-                HidppWheel::Main,
+                HidppWheel::Held,
                 ScrollStream::Wheel,
                 held_wheel_scroll(delta, per_notch, plan.invert_wheel),
                 1.0,
