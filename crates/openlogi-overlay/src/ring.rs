@@ -7,11 +7,10 @@
 //! the same panel is drawn at the pointer, in the one window that heard it last.
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, ClickEvent, Context, Div, Entity, Hsla,
-    InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point,
-    Render, SharedString, Size, StatefulInteractiveElement as _, Styled, Subscription, Window,
-    WindowAppearance, WindowBackgroundAppearance, WindowHandle, WindowId, WindowKind,
-    WindowOptions, canvas, div, linear_color_stop, linear_gradient, point,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, ClickEvent, Context, Div, Entity,
+    Hsla, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels, Point, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
+    WindowBackgroundAppearance, WindowHandle, WindowId, WindowKind, WindowOptions, div, point,
     prelude::FluentBuilder as _, px, svg,
 };
 use openlogi_core::binding::{Action, ActionRingSize, ActionRingSlot};
@@ -19,6 +18,7 @@ use openlogi_ipc::ActionRingInvocation;
 use openlogi_ui::action_icons::RING_CANCEL_ICON;
 use openlogi_ui::color::{self, neutral};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::ipc::OverlayCommand;
@@ -27,19 +27,14 @@ use crate::session::{self, ClickAwaySession, ShowingRing};
 /// The ring's dimensions at one [`ActionRingSize`], in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Geometry {
-    /// The window the ring is drawn in. It is larger than the ring so a
-    /// hovered slot's label fits beside it; everything outside the slots is
+    /// The window the ring is drawn in. It is larger than the ring so the
+    /// hovered slot's label fits under it; everything outside the slots is
     /// transparent.
     pub(crate) window: f32,
     /// From the centre to each slot's centre.
     radius: f32,
     slot: f32,
-    /// A hovered slot grows by about 15% around the same centre.
-    selected_slot: f32,
-    /// How far the hovered slot's glow fades out past its edge.
-    halo: f32,
     glyph: f32,
-    selected_glyph: f32,
     cancel: f32,
     cancel_glyph: f32,
 }
@@ -54,10 +49,7 @@ impl Geometry {
                 window: 330.0,
                 radius: 62.0,
                 slot: 36.0,
-                selected_slot: 42.0,
-                halo: 11.0,
                 glyph: 16.0,
-                selected_glyph: 18.0,
                 cancel: 24.0,
                 cancel_glyph: 12.0,
             },
@@ -65,10 +57,7 @@ impl Geometry {
                 window: 360.0,
                 radius: 76.0,
                 slot: 44.0,
-                selected_slot: 50.0,
-                halo: 14.0,
                 glyph: 20.0,
-                selected_glyph: 22.0,
                 cancel: 28.0,
                 cancel_glyph: 14.0,
             },
@@ -76,10 +65,7 @@ impl Geometry {
                 window: 400.0,
                 radius: 96.0,
                 slot: 54.0,
-                selected_slot: 62.0,
-                halo: 17.0,
                 glyph: 24.0,
-                selected_glyph: 26.0,
                 cancel: 32.0,
                 cancel_glyph: 16.0,
             },
@@ -94,106 +80,66 @@ impl Geometry {
         self.cancel / 2.0
     }
 
-    /// The ring's footprint, out to a hovered slot's edge plus a margin.
+    /// The ring's footprint, out to the slots' outer edge plus a margin.
     ///
     /// A click between the slots belongs to the ring, but macOS hands a click
     /// on a nearly transparent pixel to the window below: at 1/255 alpha it
     /// reached the app under the ring, at 0.01 the ring held it (measured on
     /// macOS 27). A mid grey at that alpha shifts any desktop colour by under 1%.
     fn footprint(self) -> f32 {
-        2.0 * (self.radius + self.selected_slot / 2.0 + LABEL_GAP)
+        2.0 * (self.radius + self.slot / 2.0 + LABEL_GAP)
+    }
+
+    /// Where the hovered slot's label starts: just under the bottom slot.
+    fn label_top(self) -> f32 {
+        self.window / 2.0 + self.radius + self.slot / 2.0 + LABEL_GAP
     }
 }
 
-/// Space between a hovered slot and its label.
+/// Space between the bottom slot and the hovered slot's label.
 const LABEL_GAP: f32 = 6.0;
-/// Space a label keeps from the window edge, where its shadow would be cut off.
-const LABEL_EDGE: f32 = 4.0;
-const LABEL_MAX_WIDTH: f32 = 160.0;
-const LABEL_LINE_HEIGHT: f32 = 16.0;
-const LABEL_PADDING_X: f32 = 8.0;
+/// Widest the hover label's pill may grow. Nothing sits beside it under the
+/// ring, so it may run wider than the ring's slots; longer text is ellipsized.
+const LABEL_WIDTH: f32 = 240.0;
+const LABEL_LINE_HEIGHT: f32 = 22.0;
 const LABEL_PADDING_Y: f32 = 4.0;
-/// A label wraps once, then ends in an ellipsis; [`LABEL_MAX_HEIGHT`] fits both
-/// lines and the tail.
-const LABEL_LINES: usize = 2;
-/// The tail a label's bubble points at its slot with, and how far in from the
-/// bubble's corner it starts.
-const LABEL_TAIL_WIDTH: f32 = 12.0;
-const LABEL_TAIL_HEIGHT: f32 = 6.0;
-const LABEL_TAIL_INSET: f32 = 8.0;
-const LABEL_MAX_HEIGHT: f32 = LABEL_LINE_HEIGHT * 2.0 + LABEL_PADDING_Y * 2.0 + LABEL_TAIL_HEIGHT;
+/// The pill's height: one line, since longer text is ellipsized.
+#[cfg(test)]
+const LABEL_HEIGHT: f32 = LABEL_LINE_HEIGHT + 2.0 * LABEL_PADDING_Y;
 /// Identifies the ring's windows to the compositor, whatever kind they are.
 pub(crate) const RING_APP_ID: &str = "openlogi-action-ring";
 
-/// The ring's neutral surfaces in one system appearance.
-///
-/// The slots float over whatever is on the desktop with nothing behind them.
-/// An idle slot is a translucent disc with no edge, so the desktop shows
-/// through it; only the selected slot is solid. In light the disc is a shade
-/// off white, so it still reads over a white page. The ring follows the system
-/// appearance rather than the settings app's theme, which this process does
-/// not load. Only the accent and the shape of a grey are shared
-/// (`openlogi_ui::color`); which greys the ring picks is local by nature.
-#[derive(Clone, Copy)]
-struct RingColors {
-    slot: Hsla,
-    glyph: Hsla,
-    cancel: Hsla,
-    cancel_border: Hsla,
-    cancel_hover: Hsla,
-    cancel_glyph: Hsla,
+/// How long the slots take to fly out from the cursor to their places on the
+/// ring. Short enough to read as the ring *appearing* rather than a transition
+/// the user waits on; the cubic ease-out front-loads the motion, so the slots
+/// are most of the way home by the midpoint and the tail only settles them.
+const FLY_OUT: Duration = Duration::from_millis(180);
+
+/// Cubic ease-out: fast off the cursor, settling gently into place.
+fn ease_out_cubic(delta: f32) -> f32 {
+    1.0 - (1.0 - delta).powi(3)
 }
 
-impl RingColors {
-    const LIGHT: Self = Self {
-        slot: neutral(0.94, 0.78),
-        glyph: neutral(0.20, 1.0),
-        cancel: neutral(0.93, 0.94),
-        cancel_border: neutral(0.0, 0.10),
-        cancel_hover: neutral(0.86, 0.96),
-        cancel_glyph: neutral(0.30, 1.0),
-    };
-
-    const DARK: Self = Self {
-        slot: neutral(0.20, 0.70),
-        glyph: neutral(0.92, 1.0),
-        cancel: neutral(0.26, 0.92),
-        cancel_border: neutral(1.0, 0.12),
-        cancel_hover: neutral(0.33, 0.95),
-        cancel_glyph: neutral(0.80, 1.0),
-    };
-
-    const fn for_appearance(appearance: WindowAppearance) -> Self {
-        match appearance {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::LIGHT,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::DARK,
-        }
-    }
-}
+/// The ring's own neutral scale. It floats over whatever is on the desktop, so
+/// unlike the settings app it does not take its surfaces from the appearance:
+/// it commits to dark slots and rides its own contrast. Only the accent and
+/// the shape of a grey are shared (`openlogi_ui::color`); these greys are
+/// local by nature.
+const LABEL_PILL: Hsla = neutral(0.06, 0.82);
+const SLOT_RESTING: Hsla = neutral(0.16, 0.98);
+const CANCEL_RESTING: Hsla = neutral(0.20, 0.98);
+const GLYPH: Hsla = neutral(0.98, 1.0);
+const LABEL: Hsla = neutral(0.94, 1.0);
+const CANCEL_GLYPH: Hsla = neutral(0.82, 1.0);
 
 /// The accent deepened for a selected slot: the brand lightness sits too close
 /// to the white glyph it carries, so the fill drops to `0.48` and the ring
-/// around it rises to `0.78`. Both keep the brand hue and saturation, and read
-/// the same over light and dark desktops.
+/// around it rises to `0.78`. Both keep the brand hue and saturation.
 const SELECTED_FILL_L: f32 = 0.48;
 const SELECTED_BORDER_L: f32 = 0.78;
-const SELECTED_GLYPH: Hsla = neutral(1.0, 1.0);
-/// The selected slot's glow at its edge, as a share of the fill.
-const SELECTED_GLOW_ALPHA: f32 = 0.55;
-
-/// A label is a white speech bubble in either appearance, lifted off a white
-/// page by a soft shadow.
-const LABEL_FILL: Hsla = neutral(1.0, 1.0);
-const LABEL_TEXT: Hsla = neutral(0.10, 1.0);
-const LABEL_SHADOW: Hsla = neutral(0.0, 0.22);
 
 /// See [`Geometry::footprint`].
 const FOOTPRINT_FILL: Hsla = neutral(0.5, 0.01);
-
-/// The beam's accent opacity where it leaves the centre and where it meets
-/// the slot: it gathers toward the slot it points at.
-const BEAM_ALPHA_AT_CENTRE: f32 = 0.08;
-const BEAM_ALPHA_AT_SLOT: f32 = 0.38;
 
 /// The slot a pointer `(x, y)` off the ring's centre aims at, among the
 /// `filled` ones: the slot whose sector holds it, once it is out of the
@@ -215,148 +161,15 @@ fn aimed_slot(
         .then_some(aimed)
 }
 
-/// Corners of the beam from the centre to a highlighted `slot`, in panel
-/// coordinates: the centre, the two points where its sides touch the grown
-/// slot, and the slot's own centre, which the slot covers.
-fn beam(slot: ActionRingSlot, geometry: Geometry) -> [Point<Pixels>; 4] {
-    let centre = geometry.window / 2.0;
-    let (x, y) = slot.unit_offset();
-    let ring = geometry.radius;
-    let radius = geometry.selected_slot / 2.0;
-    // The sides run from the centre along the tangents to the slot's circle.
-    let spread = (radius / ring).asin();
-    let reach = ring.mul_add(ring, -radius * radius).sqrt();
-    let side = |angle: f32| {
-        let (sin, cos) = angle.sin_cos();
-        point(
-            px(reach.mul_add(x.mul_add(cos, -y * sin), centre)),
-            px(reach.mul_add(x.mul_add(sin, y * cos), centre)),
-        )
-    };
-    [
-        point(px(centre), px(centre)),
-        side(spread),
-        point(px(x.mul_add(ring, centre)), px(y.mul_add(ring, centre))),
-        side(-spread),
-    ]
-}
-
-/// The beam drawn under a highlighted `slot`, over the whole panel.
-fn beam_element(slot: ActionRingSlot, geometry: Geometry) -> impl IntoElement {
-    let (x, y) = slot.unit_offset();
-    // A gradient's angle starts at the top and turns clockwise.
-    let toward_slot = x.atan2(-y).to_degrees().rem_euclid(360.0);
-    let accent = color::accent_at_lightness(SELECTED_FILL_L);
-    let fill = linear_gradient(
-        toward_slot,
-        linear_color_stop(accent.alpha(BEAM_ALPHA_AT_CENTRE), 0.0),
-        linear_color_stop(accent.alpha(BEAM_ALPHA_AT_SLOT), 1.0),
-    );
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let [apex, side, tip, other_side] =
-                beam(slot, geometry).map(|corner| bounds.origin + corner);
-            let mut path = PathBuilder::fill();
-            path.move_to(apex);
-            path.line_to(side);
-            path.line_to(tip);
-            path.line_to(other_side);
-            path.close();
-            if let Ok(path) = path.build() {
-                window.paint_path(path, fill);
-            }
-        },
+/// Where a slot sits `progress` (0..=1) of the way from the ring's centre to
+/// its `home` placement. Positions are the slot's top-left corner, as GPUI lays
+/// it out.
+fn fly_out_position(geometry: Geometry, home: (f32, f32), progress: f32) -> (f32, f32) {
+    let centre = geometry.window / 2.0 - geometry.slot / 2.0;
+    (
+        (home.0 - centre).mul_add(progress, centre),
+        (home.1 - centre).mul_add(progress, centre),
     )
-    .absolute()
-    .left_0()
-    .top_0()
-    .size(px(geometry.window))
-}
-
-/// Which way a label grows from the point it is pinned to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Grow {
-    Before,
-    Centred,
-    After,
-}
-
-impl Grow {
-    /// Away from the ring's centre along one axis of a slot's unit offset.
-    fn away_from_centre(offset: f32) -> Self {
-        if offset > 0.01 {
-            Self::After
-        } else if offset < -0.01 {
-            Self::Before
-        } else {
-            Self::Centred
-        }
-    }
-}
-
-/// The box a hovered slot's label may fill, in panel coordinates, and the
-/// edges of it the label keeps to.
-///
-/// The label sits just outside its slot and grows away from the ring's centre,
-/// so it never covers another slot, and it stays in the window. Straight out
-/// from a side slot there is room only for a short word, so a side slot's label
-/// sits on its upper shoulder instead.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LabelPlace {
-    left: f32,
-    top: f32,
-    width: f32,
-    horizontal: Grow,
-    vertical: Grow,
-}
-
-impl LabelPlace {
-    fn of(slot: ActionRingSlot, geometry: Geometry) -> Self {
-        let centre = geometry.window / 2.0;
-        let (x, y) = slot.unit_offset();
-        let horizontal = Grow::away_from_centre(x);
-        let ((anchor_x, anchor_y), vertical) = if Grow::away_from_centre(y) == Grow::Centred {
-            (
-                (
-                    centre + x * (geometry.radius + LABEL_GAP),
-                    centre - geometry.selected_slot / 2.0 - LABEL_GAP,
-                ),
-                Grow::Before,
-            )
-        } else {
-            let reach = geometry.radius + geometry.selected_slot / 2.0 + LABEL_GAP;
-            (
-                (centre + x * reach, centre + y * reach),
-                Grow::away_from_centre(y),
-            )
-        };
-        let room_before = anchor_x - LABEL_EDGE;
-        let room_after = geometry.window - LABEL_EDGE - anchor_x;
-        let width = match horizontal {
-            Grow::Before => room_before,
-            Grow::After => room_after,
-            Grow::Centred => 2.0 * room_before.min(room_after),
-        }
-        .min(LABEL_MAX_WIDTH);
-        let left = match horizontal {
-            Grow::Before => anchor_x - width,
-            Grow::Centred => anchor_x - width / 2.0,
-            Grow::After => anchor_x,
-        };
-        let top = match vertical {
-            Grow::Before => anchor_y - LABEL_MAX_HEIGHT,
-            Grow::Centred => anchor_y - LABEL_MAX_HEIGHT / 2.0,
-            Grow::After => anchor_y,
-        };
-        Self {
-            left,
-            top,
-            width,
-            horizontal,
-            vertical,
-        }
-    }
 }
 
 /// Where the ring's panel sits inside the window it was given.
@@ -412,11 +225,48 @@ struct ActiveRing {
     invocation: ActionRingInvocation,
     commands: mpsc::UnboundedSender<OverlayCommand>,
     hovered: Option<ActionRingSlot>,
+    /// The slot the pointer aims at, landed or not. It becomes `hovered` once
+    /// the slots have landed.
+    aim: Option<ActionRingSlot>,
+    /// Whether the fly-out has been started. GPUI draws a new window once,
+    /// synchronously, before the platform has put it on screen, and an
+    /// animation started on that draw has its clock running while the window
+    /// is still invisible; by the first frame anyone sees, most of the motion
+    /// is gone. So the first render that draws the panel only parks the slots
+    /// at the cursor and asks for a frame, and the fly-out starts on the next.
+    armed: bool,
+    /// Whether the fly-out has landed, so the slots answer the pointer. Until
+    /// then a slot the pointer aims at is neither hovered nor clicked: every
+    /// open would otherwise send a hover (and the agent a second haptic on top
+    /// of the press's) before the slots are where they will be.
+    landed: bool,
+    /// Lands the fly-out one [`FLY_OUT`] after the render that starts it, or
+    /// at once under Reduce Motion, which draws the slots in place. Dropped,
+    /// and so cancelled, if this window stops drawing the panel or the
+    /// session is replaced first.
+    landing: Option<Task<()>>,
     /// Publishes click-away identity for exactly this active session's lifetime.
     _showing: ShowingRing,
 }
 
 impl ActiveRing {
+    const fn new(
+        invocation: ActionRingInvocation,
+        commands: mpsc::UnboundedSender<OverlayCommand>,
+        showing: ShowingRing,
+    ) -> Self {
+        Self {
+            invocation,
+            commands,
+            hovered: None,
+            aim: None,
+            armed: false,
+            landed: false,
+            landing: None,
+            _showing: showing,
+        }
+    }
+
     const fn geometry(&self) -> Geometry {
         Geometry::of(self.invocation.size)
     }
@@ -433,58 +283,113 @@ impl ActiveRing {
         true
     }
 
-    fn slot_element(&self, slot: ActionRingSlot, colors: RingColors) -> Option<gpui::AnyElement> {
+    /// Record the slot the pointer aims at, hovering it if the slots have
+    /// landed. Answers whether the hover changed.
+    fn aim(&mut self, slot: Option<ActionRingSlot>) -> bool {
+        self.aim = slot;
+        self.landed && self.hover(slot)
+    }
+
+    /// The fly-out has landed: hover whatever the pointer aims at.
+    fn land(&mut self) {
+        self.landed = true;
+        self.landing = None;
+        let _ = self.hover(self.aim);
+    }
+
+    /// This window stopped drawing the panel. The slots' animation state goes
+    /// with it, so when the window takes the panel back they fly out afresh
+    /// and must land again before they answer.
+    fn lose_panel(&mut self) {
+        self.aim = None;
+        self.landed = false;
+        self.landing = None;
+        let _ = self.hover(None);
+    }
+
+    /// Advance the fly-out on a render that draws the panel, answering whether
+    /// the slots fly out on it. The first such render only parks them under
+    /// the cursor and asks for a frame (see `armed`); the next starts the
+    /// fly-out and the landing that follows it.
+    fn fly_out_frame(&mut self, window: &mut Window, cx: &mut Context<RingView>) -> bool {
+        let armed = std::mem::replace(&mut self.armed, true);
+        if !armed {
+            window.request_animation_frame();
+        } else if !self.landed && self.landing.is_none() {
+            // Reduce Motion draws the slots in place, so the ring must not
+            // look ready while ignoring the pointer.
+            let flight = if cx.reduce_motion() {
+                Duration::ZERO
+            } else {
+                FLY_OUT
+            };
+            let flight = cx.background_executor().timer(flight);
+            self.landing = Some(cx.spawn_in(window, async move |this, cx| {
+                flight.await;
+                let _ = this.update(cx, RingView::land);
+            }));
+        }
+        armed
+    }
+
+    /// One slot, parked under the cursor until `armed`, then flying out to
+    /// its place and fading in on the way. Reduce Motion renders the end
+    /// state directly (GPUI's contract for one-shot animations), so the ring
+    /// simply appears in place.
+    fn slot_element(&self, slot: ActionRingSlot, armed: bool) -> Option<gpui::AnyElement> {
         let presentation = self.invocation.slots.get(&slot)?;
         let icon_path = presentation.icon.asset_path();
         let selected = self.hovered == Some(slot);
         let geometry = self.geometry();
-        let (size, glyph_size, glyph) = if selected {
-            (
-                geometry.selected_slot,
-                geometry.selected_glyph,
-                SELECTED_GLYPH,
-            )
-        } else {
-            (geometry.slot, geometry.glyph, colors.glyph)
+        let home = slot.placement(geometry.window, geometry.radius, geometry.slot);
+        let element = div()
+            .absolute()
+            .size(px(geometry.slot))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(if selected {
+                color::accent_at_lightness(SELECTED_FILL_L)
+            } else {
+                SLOT_RESTING
+            })
+            .when(selected, |slot| {
+                slot.border_2()
+                    .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
+            })
+            .shadow_md()
+            .child(
+                svg()
+                    .path(icon_path)
+                    .size(px(geometry.glyph))
+                    .text_color(GLYPH),
+            );
+        let fly_out = move |slot: Div, progress: f32| {
+            let (left, top) = fly_out_position(geometry, home, progress);
+            slot.left(px(left)).top(px(top)).opacity(progress)
         };
-        // A hovered slot grows around the centre it rests on.
-        let (left, top) = slot.placement(geometry.window, geometry.radius, size);
-        Some(
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .size(px(size))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .map(|slot| {
-                    if selected {
-                        // The chosen slot glows in its own colour, fading out
-                        // into the desktop; the others stay crisp.
-                        let fill = color::accent_at_lightness(SELECTED_FILL_L);
-                        slot.border_2()
-                            .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
-                            .bg(fill)
-                            .shadow(vec![BoxShadow {
-                                color: fill.alpha(SELECTED_GLOW_ALPHA),
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(geometry.halo),
-                                spread_radius: px(geometry.halo / 4.0),
-                                inset: false,
-                            }])
-                    } else {
-                        slot.bg(colors.slot)
-                    }
-                })
-                .child(svg().path(icon_path).size(px(glyph_size)).text_color(glyph))
-                .into_any_element(),
-        )
+        Some(if armed {
+            // Named for the session: a reused window keeps an animation's
+            // state by id, and a new session's slots must fly out afresh.
+            let id =
+                SharedString::from(format!("ring-slot-fly-out-{}", self.invocation.session_id));
+            element
+                .with_animation(
+                    (id, slot.index()),
+                    Animation::new(FLY_OUT).with_easing(ease_out_cubic),
+                    fly_out,
+                )
+                .into_any_element()
+        } else {
+            fly_out(element, 0.0).into_any_element()
+        })
     }
 
     /// The ring's square panel. Both placements anchor this same element.
-    fn panel(&self, colors: RingColors) -> Div {
+    /// `armed` is whether the slots fly out on this render or wait under the
+    /// cursor.
+    fn panel(&self, armed: bool) -> Div {
         let geometry = self.geometry();
         let window = geometry.window;
         let footprint = geometry.footprint();
@@ -500,13 +405,16 @@ impl ActiveRing {
             } else {
                 presentation.label.clone()
             };
-            Some((slot, SharedString::from(label)))
+            Some(SharedString::from(label))
         });
         let slots = ActionRingSlot::ALL
             .into_iter()
-            .filter_map(|slot| self.slot_element(slot, colors))
+            .filter_map(|slot| self.slot_element(slot, armed))
             .collect::<Vec<_>>();
 
+        // The cancel button is not animated: it marks the cursor the ring was
+        // raised at, and it is there on the first frame so the press reads as
+        // acknowledged before the slots have finished arriving.
         div()
             .relative()
             .size(px(window))
@@ -519,9 +427,6 @@ impl ActiveRing {
                     .rounded_full()
                     .bg(FOOTPRINT_FILL),
             )
-            .when_some(self.hovered, |ring, slot| {
-                ring.child(beam_element(slot, geometry))
-            })
             .children(slots)
             .child(
                 div()
@@ -534,10 +439,8 @@ impl ActiveRing {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .border_1()
-                    .border_color(colors.cancel_border)
-                    .bg(colors.cancel)
-                    .hover(move |cancel| cancel.bg(colors.cancel_hover))
+                    .bg(CANCEL_RESTING)
+                    .shadow_md()
                     // An `svg` paints only with its own text colour; a parent's
                     // does not reach it.
                     .child(
@@ -545,15 +448,39 @@ impl ActiveRing {
                             .path(RING_CANCEL_ICON)
                             .size(px(geometry.cancel_glyph))
                             .flex_none()
-                            .text_color(colors.cancel_glyph),
+                            .text_color(CANCEL_GLYPH),
                     ),
             )
-            .when_some(hovered_label, |ring, (slot, label)| {
-                ring.child(label_element(
-                    LabelPlace::of(slot, geometry),
-                    label,
-                    geometry,
-                ))
+            .when_some(hovered_label, |ring, label| {
+                // With the desktop showing through the ring, the label brings
+                // its own dark pill so it stays legible over anything. It sits
+                // under the ring, where it never covers a target. Only one
+                // line fits between the bottom slot and the window's edge, so
+                // a long label is ellipsized rather than wrapped and clipped.
+                ring.child(
+                    div()
+                        .absolute()
+                        .left(px((window - LABEL_WIDTH) / 2.0))
+                        .top(px(geometry.label_top()))
+                        .w(px(LABEL_WIDTH))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px_3()
+                                .py(px(LABEL_PADDING_Y))
+                                .rounded_full()
+                                .bg(LABEL_PILL)
+                                .shadow_md()
+                                .text_center()
+                                .text_sm()
+                                .line_height(px(LABEL_LINE_HEIGHT))
+                                .text_color(LABEL)
+                                .truncate()
+                                .child(label),
+                        ),
+                )
             })
     }
 }
@@ -593,8 +520,9 @@ fn observe_pointer(
             .read(cx)
             .center_in(window.window_handle().window_id())
             .is_none()
+            && let RingState::Active(active) = &mut this.state
         {
-            let _ = this.hover(None);
+            active.lose_panel();
         }
         cx.notify();
     })
@@ -616,12 +544,7 @@ impl RingView {
         let showing = live.showing(invocation.session_id);
         let pointer_changes = observe_pointer(&pointer, window, cx);
         Self {
-            state: RingState::Active(ActiveRing {
-                invocation,
-                commands,
-                hovered: None,
-                _showing: showing,
-            }),
+            state: RingState::Active(ActiveRing::new(invocation, commands, showing)),
             placement,
             pointer,
             _pointer_changes: pointer_changes,
@@ -688,12 +611,7 @@ impl RingView {
         // guard so an in-flight outside click cannot observe `None` or pair
         // the old session id with the new ring.
         let showing = live.showing(invocation.session_id);
-        self.state = RingState::Active(ActiveRing {
-            invocation,
-            commands,
-            hovered: None,
-            _showing: showing,
-        });
+        self.state = RingState::Active(ActiveRing::new(invocation, commands, showing));
         window.set_window_title(&window_title());
         cx.notify();
     }
@@ -739,15 +657,21 @@ impl RingView {
         }
     }
 
-    /// Highlight `slot`, or none, and tell the agent when that changes: a
-    /// held trigger's release chooses what the agent last heard. Answers
-    /// whether it changed.
-    fn hover(&mut self, slot: Option<ActionRingSlot>) -> bool {
-        match &mut self.state {
-            RingState::Active(active) => active.hover(slot),
-            RingState::Parked => false,
-            #[cfg(target_os = "macos")]
-            RingState::Warming => false,
+    /// The fly-out has landed: the slots answer the pointer from now on.
+    fn land(&mut self, cx: &mut Context<Self>) {
+        if let RingState::Active(active) = &mut self.state {
+            active.land();
+            cx.notify();
+        }
+    }
+
+    /// Whether the active session's fly-out is under way and whether it has
+    /// landed.
+    #[cfg(test)]
+    pub(crate) fn flight(&self) -> Option<(bool, bool)> {
+        match &self.state {
+            RingState::Active(active) => Some((active.landing.is_some(), active.landed)),
+            _ => None,
         }
     }
 
@@ -762,138 +686,14 @@ impl RingView {
     }
 }
 
-/// A hovered slot's label, painted over the whole ring.
-///
-/// GPUI paints a primitive above only those whose bounds it overlaps, and a
-/// drop shadow's bounds end where its blur begins: the selected slot's glow
-/// reaches past them and would paint over the label's near edge. A layer
-/// spanning the panel overlaps the glow, so everything in it lands on top.
-fn label_element(place: LabelPlace, label: SharedString, geometry: Geometry) -> impl IntoElement {
-    canvas(
-        move |panel, window, cx| {
-            let mut bubble = label_bubble(place, label).into_any_element();
-            let origin = panel.origin + point(px(place.left), px(place.top));
-            let space = Size::new(px(place.width), px(LABEL_MAX_HEIGHT));
-            bubble.prepaint_as_root(origin, space.into(), window, cx);
-            bubble
-        },
-        |panel, mut bubble, window, cx| {
-            window.paint_layer(panel, |window| bubble.paint(window, cx));
-        },
-    )
-    .absolute()
-    .left_0()
-    .top_0()
-    .size(px(geometry.window))
-}
-
-/// A label as a speech bubble, kept to the edges of its [`LabelPlace`] that
-/// touch the slot. Long labels wrap once and then end in an ellipsis.
-fn label_bubble(place: LabelPlace, label: SharedString) -> Div {
-    // The tail leaves the bubble on the side facing the slot. It comes after
-    // the bubble so it paints over the bubble's shadow, and a bubble that
-    // grows downward reverses the column to put the tail on top.
-    let points_up = place.vertical == Grow::After;
-    let bubble = div()
-        .max_w(px(place.width))
-        .px(px(LABEL_PADDING_X))
-        .py(px(LABEL_PADDING_Y))
-        .rounded_lg()
-        .bg(LABEL_FILL)
-        .shadow(vec![BoxShadow {
-            color: LABEL_SHADOW,
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .text_xs()
-        .line_height(px(LABEL_LINE_HEIGHT))
-        .text_color(LABEL_TEXT)
-        .line_clamp(LABEL_LINES)
-        .text_ellipsis()
-        .child(label);
-    div()
-        .w(px(place.width))
-        .h(px(LABEL_MAX_HEIGHT))
-        .flex()
-        .map(|region| match place.horizontal {
-            Grow::Before => region.justify_end(),
-            Grow::Centred => region.justify_center(),
-            Grow::After => region.justify_start(),
-        })
-        .map(|region| match place.vertical {
-            Grow::Before => region.items_end(),
-            Grow::Centred => region.items_center(),
-            Grow::After => region.items_start(),
-        })
-        .child(
-            div()
-                .flex()
-                .map(|column| {
-                    if points_up {
-                        column.flex_col_reverse()
-                    } else {
-                        column.flex_col()
-                    }
-                })
-                .map(|column| match place.horizontal {
-                    Grow::Before => column.items_end(),
-                    Grow::Centred => column.items_center(),
-                    Grow::After => column.items_start(),
-                })
-                .child(bubble)
-                .child(label_tail(place.horizontal, points_up)),
-        )
-}
-
-/// A label's tail: a triangle whose base sinks a pixel into the bubble, so no
-/// seam shows, and whose tip leans toward the slot when the bubble sits off to
-/// one side of it.
-fn label_tail(horizontal: Grow, points_up: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let (base, tip) = if points_up {
-                (bounds.bottom(), bounds.top())
-            } else {
-                (bounds.top(), bounds.bottom())
-            };
-            let tip_x = match horizontal {
-                Grow::Before => bounds.right(),
-                Grow::Centred => bounds.center().x,
-                Grow::After => bounds.left(),
-            };
-            let mut path = PathBuilder::fill();
-            path.move_to(point(bounds.left(), base));
-            path.line_to(point(bounds.right(), base));
-            path.line_to(point(tip_x, tip));
-            path.close();
-            if let Ok(path) = path.build() {
-                window.paint_path(path, LABEL_FILL);
-            }
-        },
-    )
-    .flex_none()
-    .w(px(LABEL_TAIL_WIDTH))
-    .h(px(LABEL_TAIL_HEIGHT + 1.0))
-    .map(|tail| {
-        if points_up {
-            tail.mb(px(-1.0))
-        } else {
-            tail.mt(px(-1.0))
-        }
-    })
-    .map(|tail| match horizontal {
-        Grow::Before => tail.mr(px(LABEL_TAIL_INSET)),
-        Grow::Centred => tail,
-        Grow::After => tail.ml(px(LABEL_TAIL_INSET)),
-    })
-}
-
 impl Render for RingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = match &self.state {
+        let placement = self.placement;
+        let center = self
+            .pointer
+            .read(cx)
+            .center_in(window.window_handle().window_id());
+        let active = match &mut self.state {
             RingState::Active(active) => active,
             RingState::Parked => return div().id("ring-root").size_full(),
             #[cfg(target_os = "macos")]
@@ -906,21 +706,17 @@ impl Render for RingView {
         };
         let session_id = active.invocation.session_id;
         let root_commands = active.commands.clone();
-        let placement = self.placement;
-        let center = self
-            .pointer
-            .read(cx)
-            .center_in(window.window_handle().window_id());
-        let colors = RingColors::for_appearance(window.appearance());
         let geometry = active.geometry();
         let panel =
             panel_origin(placement, geometry, center, window.viewport_size()).map(|origin| {
+                let armed = active.fly_out_frame(window, cx);
                 div()
                     .absolute()
                     .left(origin.x)
                     .top(origin.y)
-                    .child(active.panel(colors))
+                    .child(active.panel(armed))
             });
+        let landed = active.landed;
         let click_pointer = self.pointer.clone();
         let filled: Vec<_> = active.invocation.slots.keys().copied().collect();
         let cancel_commands = active.commands.clone();
@@ -954,7 +750,7 @@ impl Render for RingView {
                     return;
                 };
                 let aimed = aimed_slot(active.invocation.slots.keys().copied(), geometry, x, y);
-                if active.hover(aimed) {
+                if active.aim(aimed) {
                     cx.notify();
                 }
             }))
@@ -971,6 +767,9 @@ impl Render for RingView {
                 )
                 .and_then(|(x, y)| aimed_slot(filled.iter().copied(), geometry, x, y));
                 let command = match aimed {
+                    // A slot still flying out ignores the click, as it
+                    // ignores the pointer.
+                    Some(_) if !landed => return,
                     Some(slot) => OverlayCommand::Activate { session_id, slot },
                     None => OverlayCommand::Cancel { session_id },
                 };
@@ -1346,6 +1145,7 @@ mod tests {
 
         let mut below_cx = VisualTestContext::from_window(below.into(), cx);
         below_cx.simulate_mouse_move(center, None, Modifiers::default());
+        land(cx, below);
         below_cx.simulate_mouse_move(top_slot_at(center), None, Modifiers::default());
         assert_eq!(
             below.read_with(cx, |view, _| view.hovered()).unwrap(),
@@ -1383,6 +1183,7 @@ mod tests {
             "the covered window redraws without its panel"
         );
 
+        land(cx, above);
         above_cx.simulate_mouse_move(top_slot_at(center), None, Modifiers::default());
         assert_eq!(
             above.read_with(cx, |view, _| view.hovered()).unwrap(),
@@ -1411,6 +1212,7 @@ mod tests {
                     cx,
                 )
             });
+            land(cx, ring);
             let mut ring_cx = VisualTestContext::from_window(ring.into(), cx);
             let geometry = Geometry::of(size);
             let centre = geometry.window / 2.0;
@@ -1480,6 +1282,7 @@ mod tests {
                 cx,
             )
         });
+        land(cx, ring);
         let mut ring_cx = VisualTestContext::from_window(ring.into(), cx);
         let centre = MEDIUM.window / 2.0;
         let top = point(px(centre), px(centre - MEDIUM.radius));
@@ -1540,52 +1343,199 @@ mod tests {
         );
     }
 
-    /// At every ring size, a hovered slot's label, at its longest and tallest,
-    /// stays in the window and clear of every slot, including the hovered one
-    /// at its grown size.
+    /// At every ring size, the hover label's pill fits in the window under the
+    /// ring, clear of the bottom slot.
     #[test]
-    fn a_hovered_slots_label_stays_in_the_window_and_off_every_slot() {
-        for ring in ActionRingSize::ALL {
-            labels_fit(Geometry::of(ring));
+    fn the_hover_label_fits_under_the_ring_at_every_size() {
+        for size in ActionRingSize::ALL {
+            let geometry = Geometry::of(size);
+            let bottom_slot_edge = geometry.window / 2.0 + geometry.radius + geometry.slot / 2.0;
+            assert!(geometry.label_top() > bottom_slot_edge, "{size:?}");
+            assert!(
+                geometry.label_top() + LABEL_HEIGHT <= geometry.window,
+                "{size:?}: the label leaves the {} pt window",
+                geometry.window
+            );
+            assert!(LABEL_WIDTH <= geometry.window, "{size:?}");
         }
     }
 
-    #[track_caller]
-    fn labels_fit(geometry: Geometry) {
-        let window = geometry.window;
-        let overlaps = |place: LabelPlace, slot: ActionRingSlot, size: f32| {
-            let (left, top) = slot.placement(window, geometry.radius, size);
-            let (cx, cy, r) = (left + size / 2.0, top + size / 2.0, size / 2.0);
-            let nearest_x = cx.clamp(place.left, place.left + place.width);
-            let nearest_y = cy.clamp(place.top, place.top + LABEL_MAX_HEIGHT);
-            (cx - nearest_x).hypot(cy - nearest_y) < r
-        };
-        for hovered in ActionRingSlot::ALL {
-            let place = LabelPlace::of(hovered, geometry);
-            assert!(
-                place.left >= 0.0
-                    && place.top >= 0.0
-                    && place.left + place.width <= window
-                    && place.top + LABEL_MAX_HEIGHT <= window,
-                "{hovered:?}'s label leaves the {window} pt window: {place:?}"
-            );
-            assert!(
-                place.width >= 90.0,
-                "{hovered:?}'s label has room for only {} pt in the {window} pt window",
-                place.width
-            );
-            for slot in ActionRingSlot::ALL {
-                let size = if slot == hovered {
-                    geometry.selected_slot
-                } else {
-                    geometry.slot
-                };
-                assert!(
-                    !overlaps(place, slot, size),
-                    "{hovered:?}'s label covers {slot:?} in the {window} pt window: {place:?}"
-                );
-            }
+    #[test]
+    fn slots_fly_out_from_the_centre_to_their_placement() {
+        for size in ActionRingSize::ALL {
+            let geometry = Geometry::of(size);
+            let home =
+                ActionRingSlot::Right.placement(geometry.window, geometry.radius, geometry.slot);
+            let centre = geometry.window / 2.0 - geometry.slot / 2.0;
+            assert_eq!(fly_out_position(geometry, home, 0.0), (centre, centre));
+            assert_eq!(fly_out_position(geometry, home, 1.0), home);
+            let (mid_x, mid_y) = fly_out_position(geometry, home, 0.5);
+            assert!((mid_x - (centre + geometry.radius / 2.0)).abs() < 1e-3);
+            assert!((mid_y - centre).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn the_fly_out_curve_is_front_loaded_and_lands_exactly() {
+        assert!((ease_out_cubic(0.0)).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+        assert!(ease_out_cubic(0.5) > 0.85);
+    }
+
+    /// Open one of a ring's windows, drawing the panel at `placement`.
+    fn open_ring(
+        cx: &mut TestAppContext,
+        commands: &mpsc::UnboundedSender<OverlayCommand>,
+        live: &Arc<ClickAwaySession>,
+        placement: Placement,
+        pointer: &Entity<RingPointer>,
+    ) -> WindowHandle<RingView> {
+        let (commands, live, pointer) = (commands.clone(), Arc::clone(live), pointer.clone());
+        cx.add_window(move |window, cx| {
+            RingView::new(
+                invocation(),
+                commands,
+                &live,
+                placement,
+                pointer,
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Draw `ring` until its fly-out has started: the first frame that draws
+    /// the panel parks the slots, and the next one sends them out.
+    fn start_fly_out(cx: &mut TestAppContext, ring: WindowHandle<RingView>) {
+        for _ in 0..2 {
+            ring.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+        assert!(
+            ring.read_with(cx, |view, _| view
+                .flight()
+                .is_some_and(|(flying, landed)| flying || landed))
+                .unwrap(),
+            "the fly-out has started"
+        );
+    }
+
+    /// Draw `ring` until its slots have flown out and landed.
+    fn land(cx: &mut TestAppContext, ring: WindowHandle<RingView>) {
+        start_fly_out(cx, ring);
+        cx.executor().advance_clock(FLY_OUT);
+        cx.run_until_parked();
+        assert_eq!(
+            ring.read_with(cx, |view, _| view.flight()).unwrap(),
+            Some((false, true)),
+            "the slots have landed"
+        );
+    }
+
+    /// Before the slots land, aiming at one neither hovers it nor tells the
+    /// agent, and a click on it does nothing; on landing, the slot the pointer
+    /// rests on is hovered, reported once.
+    #[gpui::test]
+    fn a_slot_aimed_at_in_flight_is_hovered_once_the_slots_land(cx: &mut TestAppContext) {
+        let live = Arc::new(ClickAwaySession::new());
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let pointer = cx.new(|_| RingPointer::default());
+        let ring = open_ring(cx, &commands, &live, Placement::Window, &pointer);
+        start_fly_out(cx, ring);
+
+        let mut ring_cx = VisualTestContext::from_window(ring.into(), cx);
+        let centre = MEDIUM.window / 2.0;
+        let top = point(px(centre), px(centre - MEDIUM.radius));
+        ring_cx.simulate_mouse_move(top, None, Modifiers::default());
+        ring_cx.simulate_click(top, Modifiers::default());
+        assert_eq!(
+            ring.read_with(cx, |view, _| view.hovered()).unwrap(),
+            None,
+            "not before the slots land"
+        );
+        assert_eq!(sent.try_recv().ok(), None, "nothing sent in flight");
+        assert_eq!(
+            ring.read_with(cx, |view, _| view.session_id()).unwrap(),
+            Some(7),
+            "a click in flight leaves the ring open"
+        );
+
+        cx.executor().advance_clock(FLY_OUT);
+        cx.run_until_parked();
+        assert_eq!(
+            ring.read_with(cx, |view, _| view.hovered()).unwrap(),
+            Some(ActionRingSlot::Top),
+            "the slot the pointer rests on is hovered on landing"
+        );
+        assert_eq!(
+            sent.try_recv().ok(),
+            Some(OverlayCommand::Hover {
+                session_id: 7,
+                slot: Some(ActionRingSlot::Top)
+            })
+        );
+        assert_eq!(sent.try_recv().ok(), None, "reported once");
+    }
+
+    #[gpui::test]
+    fn under_reduce_motion_the_slots_answer_as_soon_as_they_appear(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let live = Arc::new(ClickAwaySession::new());
+        let (commands, _sent) = mpsc::unbounded_channel();
+        let pointer = cx.new(|_| RingPointer::default());
+        let ring = open_ring(cx, &commands, &live, Placement::Window, &pointer);
+        start_fly_out(cx, ring);
+        assert_eq!(
+            ring.read_with(cx, |view, _| view.flight()).unwrap(),
+            Some((false, true)),
+            "drawn in place, so no wait"
+        );
+    }
+
+    #[gpui::test]
+    fn a_window_that_takes_the_panel_back_lands_again_before_it_answers(cx: &mut TestAppContext) {
+        let live = Arc::new(ClickAwaySession::new());
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let pointer = cx.new(|_| RingPointer::default());
+        let first = open_ring(cx, &commands, &live, Placement::AtPointer, &pointer);
+        let second = open_ring(cx, &commands, &live, Placement::AtPointer, &pointer);
+        let center = point(px(600.0), px(500.0));
+        let move_to = |cx: &mut TestAppContext, ring: WindowHandle<RingView>, at| {
+            VisualTestContext::from_window(ring.into(), cx).simulate_mouse_move(
+                at,
+                None,
+                Modifiers::default(),
+            );
+        };
+
+        move_to(cx, first, center);
+        land(cx, first);
+
+        // Another window takes the panel mid-session, then the first takes it
+        // back: its slots fly out afresh, so they must land again.
+        move_to(cx, second, center);
+        assert_eq!(
+            first.read_with(cx, |view, _| view.flight()).unwrap(),
+            Some((false, false)),
+            "a window that stops drawing the panel forgets its landing"
+        );
+        move_to(cx, first, center);
+        start_fly_out(cx, first);
+        while sent.try_recv().is_ok() {}
+        move_to(cx, first, top_slot_at(center));
+        assert_eq!(
+            first.read_with(cx, |view, _| view.hovered()).unwrap(),
+            None,
+            "not while the slots fly out again"
+        );
+        assert_eq!(sent.try_recv().ok(), None);
+
+        cx.executor().advance_clock(FLY_OUT);
+        cx.run_until_parked();
+        assert_eq!(
+            first.read_with(cx, |view, _| view.hovered()).unwrap(),
+            Some(ActionRingSlot::Top)
+        );
     }
 
     #[test]
@@ -1623,6 +1573,7 @@ mod tests {
         assert_eq!(live.observe(), Some(11));
 
         // Hover Top slot during session 11.
+        land(cx, first);
         let mut ring_cx = VisualTestContext::from_window(first.into(), cx);
         let centre = MEDIUM.window / 2.0;
         let top = point(px(centre), px(centre - MEDIUM.radius));
@@ -1656,6 +1607,11 @@ mod tests {
         assert_eq!(
             second.read_with(cx, |view, _| view.session_id()).unwrap(),
             Some(12)
+        );
+        assert_eq!(
+            second.read_with(cx, |view, _| view.flight()).unwrap(),
+            Some((false, false)),
+            "the new session's slots fly out afresh"
         );
         assert_eq!(
             second.read_with(cx, |view, _| view.hovered()).unwrap(),
