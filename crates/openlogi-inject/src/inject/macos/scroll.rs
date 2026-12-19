@@ -211,7 +211,7 @@ pub(in crate::inject) fn post_scroll(delta: ScrollDelta) {
 }
 
 pub(in crate::inject) fn post_smooth_scroll(delta: ScrollDelta, _phase: SmoothScrollPhase) {
-    post_continuous_scroll(delta, None);
+    post_continuous_scroll(smooth_frame_distance(delta), None);
 }
 
 pub(in crate::inject) fn post_phased_scroll(delta: ScrollDelta, phase: SmoothScrollPhase) {
@@ -405,6 +405,24 @@ fn frame_distance(delta: ScrollDelta, phase: Option<SmoothScrollPhase>) -> Scrol
     }
 }
 
+/// The distance a smoothed wheel frame goes out with: its wheel ticks as
+/// pixels, [`POINTS_PER_LINE`] to the tick, the same scale for every app.
+///
+/// Upstream posts smoothed ticks as fractional line events (#1154), which
+/// each app multiplies by its own line height, so a notch scrolls several
+/// times farther in a browser than at 10 points and the distance differs from
+/// app to app. This build keeps the pixel scale its smooth-scroll tuning was
+/// set under; unsmoothed output still goes out as fractional lines.
+fn smooth_frame_distance(delta: ScrollDelta) -> ScrollDelta {
+    match delta {
+        ScrollDelta::WheelTicks { x, y } => {
+            let points = f64::from(POINTS_PER_LINE);
+            ScrollDelta::pixels(x * points, y * points)
+        }
+        ScrollDelta::Pixels { .. } => delta,
+    }
+}
+
 /// Build (without posting) one tagged continuous pixel event.
 fn continuous_scroll_event(
     delta: QuantizedScroll,
@@ -527,6 +545,18 @@ fn set_continuous_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Smoothed wheel frames go out as pixels at 10 points per tick, so a
+    /// notch travels the same distance in every app; pixels pass through.
+    #[test]
+    fn smoothed_wheel_ticks_go_out_as_pixels() {
+        assert_eq!(
+            smooth_frame_distance(ScrollDelta::wheel_ticks(-0.25, 1.5)),
+            ScrollDelta::pixels(-2.5, 15.0)
+        );
+        let pixels = ScrollDelta::pixels(3.0, -7.0);
+        assert_eq!(smooth_frame_distance(pixels), pixels);
+    }
     use core_graphics::event::CGEventType;
 
     fn horizontal(x: i32) -> QuantizedScroll {
