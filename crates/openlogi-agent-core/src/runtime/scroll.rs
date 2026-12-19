@@ -1680,14 +1680,13 @@ impl ScrollEngine {
         // through the pulse model.
         let crisp = pixels.is_some();
         // A motion that already ended while this tick waited in the queue is
-        // finished first, so the tick starts a motion (and, on the gesture
-        // stream, a gesture) of its own rather than reviving the old one
-        // without its terminal phase.
-        if (crisp || stream == ScrollStream::Gesture)
-            && self
-                .active
-                .get(&source)
-                .is_some_and(|motion| motion.is_complete_at(at))
+        // finished first, so the tick starts a motion (and a lifecycle) of its
+        // own rather than reviving the old one without its terminal phase,
+        // exactly as if the worker had reached the old motion's end in time.
+        if self
+            .active
+            .get(&source)
+            .is_some_and(|motion| motion.is_complete_at(at))
             && let Some(mut completed) = self.active.remove(&source)
         {
             let update = completed.advance(at);

@@ -496,6 +496,9 @@ impl ScrollInputHandle {
             );
         if queued {
             Ok(())
+        } else if momentum.is_some() {
+            // Momentum scrolling steps the wheel crisply, without the step.
+            Err(scaled.into())
         } else {
             Err(scaled.scale(preferences.tuning.step.multiplier()).into())
         }
@@ -666,6 +669,86 @@ impl Drop for ScrollRuntime {
     }
 }
 
+/// The worker's view of time, which never runs backwards.
+///
+/// A producer stamps a tick with its own `Instant::now()` before queueing it,
+/// so a tick can arrive stamped a moment before a frame the worker already
+/// advanced to on its own clock. Evaluated at that earlier instant, a motion
+/// sits behind what it has already emitted, and the tick would emit a small
+/// step backwards. Every instant the engine sees passes through here instead.
+#[derive(Default)]
+struct MonotonicClock {
+    last: Option<Instant>,
+}
+
+impl MonotonicClock {
+    fn stamp(&mut self, at: Instant) -> Instant {
+        let at = self.last.map_or(at, |last| last.max(at));
+        self.last = Some(at);
+        at
+    }
+}
+
+/// Feed one accepted input to `engine` under the preferences `snapshot`, on
+/// the worker's `clock`.
+fn run_input(
+    engine: &mut ScrollEngine,
+    input: ScrollInput,
+    snapshot: ScrollPreferenceSnapshot,
+    clock: &mut MonotonicClock,
+    emit_smooth: &mut impl FnMut(ScrollFrame),
+    emit_direct: &mut impl FnMut(WheelDelta),
+) {
+    match input.output_under(snapshot.smooth_scroll) {
+        ScrollOutputMode::Smooth { at } => {
+            let at = clock.stamp(at);
+            let tuning = snapshot.smooth_tuning(&input);
+            tracing::trace!(
+                x = input.impulse.x,
+                y = input.impulse.y,
+                queued_us = at.elapsed().as_micros(),
+                "smooth wheel impulse"
+            );
+            engine.impulse_on(
+                input.stream,
+                input.source,
+                input.impulse,
+                at,
+                tuning,
+                emit_smooth,
+            );
+        }
+        ScrollOutputMode::Eased {
+            at,
+            notches,
+            momentum,
+        } => {
+            let at = clock.stamp(at);
+            let tuning = MotionTuning {
+                distance_scale: input.distance_scale,
+                ..snapshot.motion_tuning(&input.source)
+            };
+            engine.wheel_impulse(
+                input.source,
+                input.impulse,
+                notches,
+                momentum,
+                at,
+                tuning,
+                emit_smooth,
+            );
+        }
+        ScrollOutputMode::Phased { at } => {
+            let at = clock.stamp(at);
+            engine.phased_impulse(input.source, input.impulse, at, emit_smooth);
+        }
+        ScrollOutputMode::Direct => {
+            engine.cancel_source(&input.source, emit_smooth);
+            emit_direct(input.impulse);
+        }
+    }
+}
+
 fn run_worker(
     mut receive: impl FnMut(Option<Instant>) -> Result<ScrollCommand, mpsc::RecvTimeoutError>,
     controls: &mpsc::Receiver<ScrollControl>,
@@ -679,6 +762,7 @@ fn run_worker(
         ..ScrollEngine::default()
     };
     let mut observed_smoothing = preferences.smooth_scroll_enabled();
+    let mut clock = MonotonicClock::default();
     // An overflow-cancelled incarnation stays tombstoned so accepted input that
     // was already queued when control overtook the saturated queue is ignored.
     let mut cancellations = OverflowCancellations::new(shared_generation.load(Ordering::Acquire));
@@ -734,58 +818,21 @@ fn run_worker(
 
         match command {
             Ok(ScrollCommand::Input(input)) if cancellations.accepts(&input) => {
-                match input.output_under(smoothing) {
-                    ScrollOutputMode::Smooth { at } => {
-                        let tuning = snapshot.smooth_tuning(&input);
-                        tracing::trace!(
-                            x = input.impulse.x,
-                            y = input.impulse.y,
-                            queued_us = at.elapsed().as_micros(),
-                            "smooth wheel impulse"
-                        );
-                        engine.impulse_on(
-                            input.stream,
-                            input.source,
-                            input.impulse,
-                            at,
-                            tuning,
-                            emit_smooth,
-                        );
-                    }
-                    ScrollOutputMode::Eased {
-                        at,
-                        notches,
-                        momentum,
-                    } => {
-                        let tuning = MotionTuning {
-                            distance_scale: input.distance_scale,
-                            ..snapshot.motion_tuning(&input.source)
-                        };
-                        engine.wheel_impulse(
-                            input.source,
-                            input.impulse,
-                            notches,
-                            momentum,
-                            at,
-                            tuning,
-                            emit_smooth,
-                        );
-                    }
-                    ScrollOutputMode::Phased { at } => {
-                        engine.phased_impulse(input.source, input.impulse, at, emit_smooth);
-                    }
-                    ScrollOutputMode::Direct => {
-                        engine.cancel_source(&input.source, emit_smooth);
-                        emit_direct(input.impulse);
-                    }
-                }
+                run_input(
+                    &mut engine,
+                    input,
+                    snapshot,
+                    &mut clock,
+                    emit_smooth,
+                    emit_direct,
+                );
             }
             Ok(ScrollCommand::CancelSession(session)) => {
                 engine.cancel_session(&session, emit_smooth);
             }
             Ok(ScrollCommand::Input(_) | ScrollCommand::Wake) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                engine.advance_due(Instant::now(), emit_smooth);
+                engine.advance_due(clock.stamp(Instant::now()), emit_smooth);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 engine.cancel_all(emit_smooth);
@@ -1110,6 +1157,51 @@ mod tests {
             input.try_hidpp_wheel_scroll(&session, tick, None),
             Err(scaled),
             "a stopped runtime hands back the scaled distance"
+        );
+    }
+
+    /// A refused main-wheel tick comes back at the configured step only when
+    /// it would have been eased: momentum scrolling steps the wheel crisply,
+    /// without the step.
+    #[test]
+    fn a_refused_momentum_tick_is_handed_back_without_the_step() {
+        let tuning = SmoothScrollTuning {
+            step: SmoothScrollStep::try_new(3).expect("valid step"),
+            ..neutral_tuning()
+        };
+        let preferences = Arc::new(ScrollPreferences::new(true, sensitivity(7), tuning));
+        let (input, _receiver, _controls) = standalone_input(1, preferences);
+        input.accepting.store(false, Ordering::Release);
+        let session = HidppSessionId::with_epoch("mouse-a", 7);
+        let tick = ScrollDelta::wheel_ticks(0.0, 2.0);
+        let momentum = openlogi_core::config::MomentumScrolling {
+            enabled: true,
+            ..Default::default()
+        }
+        .resolve();
+        assert_eq!(
+            input.try_hidpp_wheel_scroll(&session, tick, momentum),
+            Err(ScrollDelta::wheel_ticks(0.0, 1.0)),
+            "sensitivity only"
+        );
+        assert_eq!(
+            input.try_hidpp_wheel_scroll(&session, tick, None),
+            Err(ScrollDelta::wheel_ticks(0.0, 3.0)),
+            "sensitivity and step"
+        );
+    }
+
+    #[test]
+    fn the_worker_clock_never_runs_backwards() {
+        let mut clock = MonotonicClock::default();
+        let base = Instant::now();
+        let later = base + Duration::from_millis(8);
+        assert_eq!(clock.stamp(base), base);
+        assert_eq!(clock.stamp(later), later);
+        assert_eq!(
+            clock.stamp(base + Duration::from_millis(3)),
+            later,
+            "a tick stamped before the last frame is taken at that frame"
         );
     }
 
