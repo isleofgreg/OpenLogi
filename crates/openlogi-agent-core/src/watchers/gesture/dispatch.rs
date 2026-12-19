@@ -17,7 +17,7 @@ use self::wheel::{ScrollScale, WheelAccumulators, WheelOutput, WheelRotation};
 use super::GestureOutputs;
 use crate::capture_plan::DispatchPlan;
 use crate::runtime::hook::SharedHookMaps;
-use crate::runtime::scroll::HidppWheel;
+use crate::runtime::scroll::{HidppWheel, ScrollStream};
 use crate::runtime::{HidppSessionId, PointerPress, PressToken};
 
 /// Effective thumb-wheel configuration whose continuity is tied to one
@@ -28,6 +28,8 @@ pub(super) struct WheelConfiguration {
     up: Action,
     down: Action,
     sensitivity: ThumbwheelSensitivity,
+    /// Which application-visible stream the wheel's continuous scroll joins.
+    stream: ScrollStream,
 }
 
 impl WheelConfiguration {
@@ -42,6 +44,13 @@ impl WheelConfiguration {
             up: action(ButtonId::ThumbwheelScrollUp),
             down: action(ButtonId::ThumbwheelScrollDown),
             sensitivity: plan.thumbwheel_sensitivity,
+            // Only macOS carries a scroll phase; elsewhere the gesture
+            // stream would only delay the wheel's output by a frame.
+            stream: if plan.thumbwheel_gesture_scroll && cfg!(target_os = "macos") {
+                ScrollStream::Gesture
+            } else {
+                ScrollStream::Wheel
+            },
         }
     }
 
@@ -343,6 +352,7 @@ impl InputDispatcher {
             HeldWheel::HorizontalScroll => self.outputs.post_scroll(
                 session,
                 HidppWheel::Main,
+                ScrollStream::Wheel,
                 held_wheel_scroll(delta, per_notch, plan.invert_wheel),
                 1.0,
             ),
@@ -376,6 +386,7 @@ impl InputDispatcher {
                 self.outputs.post_scroll(
                     session,
                     HidppWheel::Thumb,
+                    configuration.stream,
                     delta,
                     configuration.sensitivity.scroll_multiplier(),
                 );

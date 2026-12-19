@@ -187,3 +187,50 @@ fn shift_layer_stays_on_until_every_shift_button_is_released() {
     assert!(held.release(&session, ButtonId::Forward));
     assert!(!held.active(&session));
 }
+
+/// The thumb wheel's scroll joins the gesture stream while the app-wide
+/// switch is on (macOS only, the one platform with a scroll phase), and the
+/// wheel stream otherwise.
+#[test]
+fn the_thumb_wheel_scroll_stream_follows_the_gesture_setting() {
+    let plan = |enabled: bool| {
+        let mut config = openlogi_core::config::Config::default();
+        config.app_settings.thumbwheel_gesture_scroll = enabled;
+        crate::capture_plan::plan_for_device(
+            &config,
+            crate::capture_plan::PlanDevice {
+                physical_key: openlogi_core::device_order::PhysicalDeviceKey::parse(
+                    "unit:00000001",
+                )
+                .expect("fixture should be a physical key"),
+                config_key: "mouse-a",
+                route: openlogi_hid::DeviceRoute::Direct {
+                    vendor_id: 0x046d,
+                    product_id: 0xc548,
+                },
+                layout: None,
+            },
+            None,
+            0,
+            true,
+        )
+        .dispatch
+    };
+    let on = WheelConfiguration::for_plan(&plan(true));
+    let off = WheelConfiguration::for_plan(&plan(false));
+    let expected_on = if cfg!(target_os = "macos") {
+        ScrollStream::Gesture
+    } else {
+        ScrollStream::Wheel
+    };
+    assert_eq!(on.stream, expected_on);
+    assert_eq!(off.stream, ScrollStream::Wheel);
+    if cfg!(target_os = "macos") {
+        assert_ne!(
+            on, off,
+            "a switch flip is a configuration change that resets wheel state"
+        );
+    } else {
+        assert_eq!(on, off, "the switch changes nothing without scroll phases");
+    }
+}

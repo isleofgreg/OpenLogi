@@ -50,7 +50,7 @@ use crate::capture_plan::{
 use crate::hardware::DeviceAccess;
 use crate::receiver_access::{ReceiverAccess, ReceiverRequestState, SessionReceiverLease};
 use crate::runtime::hook::SharedHookMaps;
-use crate::runtime::scroll::{HidppWheel, ScrollInputHandle};
+use crate::runtime::scroll::{HidppWheel, ScrollInputHandle, ScrollStream};
 use crate::runtime::{ActionDispatcher, HidppSessionId};
 
 /// Output capabilities shared by every HID++ gesture capture session.
@@ -85,16 +85,19 @@ impl GestureOutputs {
         &self,
         session: &HidppSessionId,
         wheel: HidppWheel,
+        stream: ScrollStream,
         delta: ScrollDelta,
         sensitivity: f64,
     ) {
-        if let Err(direct) = self
-            .scroll
-            .try_hidpp_scroll(session, wheel, delta, sensitivity)
+        if let Err(direct) =
+            self.scroll
+                .try_hidpp_scroll(session, wheel, stream, delta, sensitivity)
         {
             // HID++ diversion consumed the physical input already, so direct
             // synthesis is this source's fail-open path. `direct` carries the
-            // step the eased output would have applied.
+            // step the eased output would have applied. A phased gesture needs
+            // the worker's lifecycle, so this fallback is always the
+            // phaseless wheel form.
             openlogi_inject::post_scroll(direct);
         }
     }
@@ -312,6 +315,7 @@ fn same_bindings(a: &DispatchPlan, b: &DispatchPlan) -> bool {
         gesture_bindings,
         side_gesture_bindings,
         thumbwheel_sensitivity,
+        thumbwheel_gesture_scroll,
         invert_wheel,
         momentum,
         pointer: _,
@@ -322,6 +326,7 @@ fn same_bindings(a: &DispatchPlan, b: &DispatchPlan) -> bool {
         && *gesture_bindings == b.gesture_bindings
         && *side_gesture_bindings == b.side_gesture_bindings
         && *thumbwheel_sensitivity == b.thumbwheel_sensitivity
+        && *thumbwheel_gesture_scroll == b.thumbwheel_gesture_scroll
         && *invert_wheel == b.invert_wheel
         && *momentum == b.momentum
         && *shift_bindings == b.shift_bindings

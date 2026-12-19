@@ -3301,3 +3301,432 @@ fn another_axis_never_keeps_a_cold_reversal_hot() {
     assert_delta(cumulative(&frames), wheel(3.0, -5.0 - 5.0 + 8.0));
     assert!(engine.active.is_empty());
 }
+
+/// Each phase `frames` gave `stream`, in order.
+fn stream_phases(frames: &[ScrollFrame], stream: ScrollStream) -> Vec<SmoothScrollPhase> {
+    frames
+        .iter()
+        .filter(|frame| frame.stream() == stream)
+        .map(|frame| frame.phase)
+        .collect()
+}
+
+fn on_stream(frames: &[ScrollFrame], stream: ScrollStream) -> Vec<ScrollFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.stream() == stream)
+        .copied()
+        .collect()
+}
+
+#[test]
+fn gesture_hold_keeps_one_roll_one_gesture() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    let thumb = thumb_source("mouse-a", 1);
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb.clone(),
+        wheel(1.0, 0.0),
+        base,
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + Duration::from_millis(100), &mut |frame| {
+        frames.push(frame);
+    });
+    // The pulse has settled but the hold has not lapsed: the distance is
+    // complete, the gesture still open, and the source sleeps until the hold
+    // lapses instead of waking every frame.
+    assert_delta(cumulative(&frames), wheel(1.0, 0.0));
+    assert!(!stream_phases(&frames, ScrollStream::Gesture).contains(&SmoothScrollPhase::Ended));
+    assert!(engine.active.contains_key(&thumb));
+    assert_eq!(engine.next_deadline(), Some(base + GESTURE_HOLD));
+
+    // A second tick inside the hold extends the same gesture.
+    let second = base + Duration::from_millis(140);
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb.clone(),
+        wheel(1.0, 0.0),
+        second,
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(second + Duration::from_millis(100), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_delta(cumulative(&frames), wheel(2.0, 0.0));
+    assert!(!stream_phases(&frames, ScrollStream::Gesture).contains(&SmoothScrollPhase::Ended));
+
+    // The hold lapses 150 ms after the last tick: a zero-distance Ended.
+    engine.advance_due(second + GESTURE_HOLD, &mut |frame| frames.push(frame));
+    let phases = stream_phases(&frames, ScrollStream::Gesture);
+    assert_eq!(phases.first(), Some(&SmoothScrollPhase::Began));
+    assert_eq!(
+        phases
+            .iter()
+            .filter(|phase| **phase == SmoothScrollPhase::Began)
+            .count(),
+        1,
+        "one roll is one gesture"
+    );
+    let last = frames.last().expect("terminal frame");
+    assert_eq!(last.kind, FrameKind::Gesture);
+    assert_eq!(last.phase, SmoothScrollPhase::Ended);
+    assert_delta(last.delta, WheelDelta::ZERO);
+    assert!(engine.active.is_empty());
+    assert!(stream_phases(&frames, ScrollStream::Wheel).is_empty());
+}
+
+#[test]
+fn gesture_and_wheel_streams_never_share_a_phase_sequence() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    engine.impulse(source(), wheel(0.0, 1.0), base, neutral(), &mut |frame| {
+        frames.push(frame);
+    });
+    engine.advance_due(base + Duration::from_millis(25), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Wheel).first(),
+        Some(&SmoothScrollPhase::Began)
+    );
+
+    // The gesture begins while the wheel stream is mid-animation, and still
+    // opens with its own Began.
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb_source("mouse-a", 1),
+        wheel(1.0, 0.0),
+        base + Duration::from_millis(25),
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + Duration::from_millis(50), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture).first(),
+        Some(&SmoothScrollPhase::Began)
+    );
+
+    // The wheel finishes first and ends its own stream without touching the
+    // still-open gesture.
+    engine.advance_due(base + Duration::from_millis(100), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Wheel).last(),
+        Some(&SmoothScrollPhase::Ended)
+    );
+    assert!(!stream_phases(&frames, ScrollStream::Gesture).contains(&SmoothScrollPhase::Ended));
+
+    engine.advance_due(base + Duration::from_millis(300), &mut |frame| {
+        frames.push(frame);
+    });
+    assert!(engine.active.is_empty());
+    for stream in [ScrollStream::Wheel, ScrollStream::Gesture] {
+        let phases = stream_phases(&frames, stream);
+        assert_eq!(
+            phases.first(),
+            Some(&SmoothScrollPhase::Began),
+            "{stream:?}"
+        );
+        assert_eq!(phases.last(), Some(&SmoothScrollPhase::Ended), "{stream:?}");
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == SmoothScrollPhase::Began)
+                .count(),
+            1,
+            "{stream:?}"
+        );
+    }
+    assert_delta(
+        cumulative(&on_stream(&frames, ScrollStream::Gesture)),
+        wheel(1.0, 0.0),
+    );
+    assert_delta(
+        cumulative(&on_stream(&frames, ScrollStream::Wheel)),
+        wheel(0.0, 1.0),
+    );
+    assert!(
+        on_stream(&frames, ScrollStream::Wheel)
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Eased),
+        "the wheel stream stays phaseless beside a gesture"
+    );
+}
+
+#[test]
+fn direct_gesture_lands_each_tick_on_the_next_frame_phased() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb_source("mouse-a", 1),
+        wheel(2.0, 0.0),
+        base,
+        MotionTuning::direct_gesture(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + FRAME_PERIOD, &mut |frame| frames.push(frame));
+    assert_delta(cumulative(&frames), wheel(2.0, 0.0));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Gesture);
+    assert_eq!(frames[0].phase, SmoothScrollPhase::Began);
+
+    engine.advance_due(base + GESTURE_HOLD, &mut |frame| frames.push(frame));
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture),
+        [SmoothScrollPhase::Began, SmoothScrollPhase::Ended]
+    );
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn a_source_changing_streams_closes_the_old_lifecycle_first() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    let thumb = thumb_source("mouse-a", 1);
+    engine.impulse(thumb.clone(), wheel(1.0, 0.0), base, neutral(), &mut |f| {
+        frames.push(f);
+    });
+    engine.advance_due(base + Duration::from_millis(25), &mut |f| frames.push(f));
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb.clone(),
+        wheel(1.0, 0.0),
+        base + Duration::from_millis(30),
+        neutral(),
+        &mut |f| frames.push(f),
+    );
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Wheel),
+        [SmoothScrollPhase::Began, SmoothScrollPhase::Cancelled]
+    );
+    engine.advance_due(base + Duration::from_millis(50), &mut |f| frames.push(f));
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture),
+        [SmoothScrollPhase::Began]
+    );
+    assert_eq!(engine.active.len(), 1);
+
+    // And back: the gesture is cancelled before the wheel stream reopens.
+    engine.impulse(
+        thumb,
+        wheel(1.0, 0.0),
+        base + Duration::from_millis(60),
+        neutral(),
+        &mut |f| frames.push(f),
+    );
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture),
+        [SmoothScrollPhase::Began, SmoothScrollPhase::Cancelled]
+    );
+}
+
+/// An unsmoothed thumb wheel switching from the wheel stream's phased
+/// gesture to the gesture stream ends the old gesture first, and back.
+#[test]
+fn a_phased_source_changing_streams_closes_the_old_lifecycle_first() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    let thumb = thumb_source("mouse-a", 1);
+    engine.phased_impulse(thumb.clone(), wheel(1.0, 0.0), base, &mut |f| {
+        frames.push(f);
+    });
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb.clone(),
+        wheel(1.0, 0.0),
+        base + Duration::from_millis(10),
+        MotionTuning::direct_gesture(),
+        &mut |f| frames.push(f),
+    );
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Wheel),
+        [SmoothScrollPhase::Began, SmoothScrollPhase::Cancelled]
+    );
+    assert!(engine.phased.is_empty());
+    engine.advance_due(base + Duration::from_millis(20), &mut |f| frames.push(f));
+    engine.phased_impulse(
+        thumb,
+        wheel(1.0, 0.0),
+        base + Duration::from_millis(30),
+        &mut |f| frames.push(f),
+    );
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture),
+        [SmoothScrollPhase::Began, SmoothScrollPhase::Cancelled]
+    );
+    assert!(engine.active.is_empty());
+}
+
+#[test]
+fn cancelling_the_wheel_stream_leaves_gestures_running() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    engine.impulse(source(), wheel(0.0, 1.0), base, neutral(), &mut |frame| {
+        frames.push(frame);
+    });
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb_source("mouse-a", 1),
+        wheel(1.0, 0.0),
+        base,
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + Duration::from_millis(25), &mut |frame| {
+        frames.push(frame);
+    });
+    engine.cancel_wheel_stream(&mut |frame| frames.push(frame));
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Wheel).last(),
+        Some(&SmoothScrollPhase::Cancelled)
+    );
+    assert!(!stream_phases(&frames, ScrollStream::Gesture).contains(&SmoothScrollPhase::Cancelled));
+    assert_eq!(engine.active.len(), 1);
+
+    engine.advance_due(base + Duration::from_millis(300), &mut |frame| {
+        frames.push(frame);
+    });
+    assert_eq!(
+        stream_phases(&frames, ScrollStream::Gesture).last(),
+        Some(&SmoothScrollPhase::Ended)
+    );
+    assert_delta(
+        cumulative(&on_stream(&frames, ScrollStream::Gesture)),
+        wheel(1.0, 0.0),
+    );
+    assert!(engine.active.is_empty());
+}
+
+/// A thumb-wheel gesture beside the main wheel's momentum: the main wheel
+/// still glides in phaseless pixels, the thumb keeps its own phased stream
+/// in ticks, and neither lifecycle ends the other.
+#[test]
+fn a_thumb_gesture_leaves_main_wheel_momentum_alone() {
+    let mut engine = momentum_engine();
+    let thumb = thumb_source("mouse", 1);
+    let start = Instant::now();
+    let mut frames = Vec::new();
+    engine.wheel_impulse(
+        hidpp_source("mouse", 1),
+        wheel(0.0, 1.0),
+        1.0,
+        start,
+        &mut |f| frames.push(f),
+    );
+    let at = start + Duration::from_millis(20);
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb,
+        wheel(3.0, 0.0),
+        at,
+        neutral(),
+        &mut |f| frames.push(f),
+    );
+    drive_wheel(
+        &mut engine,
+        &hidpp_source("mouse", 1),
+        at,
+        |_| 200.0,
+        Duration::from_millis(400),
+        &mut frames,
+    );
+    run_on(
+        &mut engine,
+        at + Duration::from_millis(400),
+        Duration::from_secs(3),
+        &mut frames,
+    );
+    assert!(
+        frames.iter().any(|f| f.kind == FrameKind::Glide),
+        "the main wheel never glided"
+    );
+    let gesture = on_stream(&frames, ScrollStream::Gesture);
+    assert!(
+        gesture
+            .iter()
+            .all(|f| f.unit == FrameUnit::Ticks && f.delta.y == 0.0)
+    );
+    assert_delta(cumulative(&gesture), wheel(3.0, 0.0));
+    let phases = stream_phases(&frames, ScrollStream::Gesture);
+    assert_eq!(phases.first(), Some(&SmoothScrollPhase::Began));
+    assert_eq!(phases.last(), Some(&SmoothScrollPhase::Ended));
+    assert!(
+        frames
+            .iter()
+            .filter(|f| f.delta.y != 0.0)
+            .all(|f| f.kind != FrameKind::Gesture && f.kind != FrameKind::Phased),
+        "a main-wheel frame joined a phased stream"
+    );
+}
+
+/// A gesture tick that waited in the queue past the previous roll's hold
+/// ends that gesture and starts its own, rather than reviving the old one
+/// without its terminal phase.
+#[test]
+fn a_queued_gesture_tick_after_the_hold_starts_a_new_gesture() {
+    let base = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    let thumb = thumb_source("mouse-a", 1);
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb.clone(),
+        wheel(1.0, 0.0),
+        base,
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    engine.advance_due(base + Duration::from_millis(100), &mut |frame| {
+        frames.push(frame);
+    });
+    // The worker never got to the hold's deadline before the next tick.
+    let late = base + GESTURE_HOLD + Duration::from_millis(40);
+    engine.impulse_on(
+        ScrollStream::Gesture,
+        thumb,
+        wheel(1.0, 0.0),
+        late,
+        neutral(),
+        &mut |frame| frames.push(frame),
+    );
+    let phases = stream_phases(&frames, ScrollStream::Gesture);
+    let ended = phases
+        .iter()
+        .position(|phase| *phase == SmoothScrollPhase::Ended)
+        .expect("the first roll's gesture ended");
+    assert_eq!(
+        phases[..=ended]
+            .iter()
+            .filter(|phase| **phase == SmoothScrollPhase::Began)
+            .count(),
+        1
+    );
+
+    engine.advance_due(
+        late + GESTURE_HOLD + Duration::from_millis(400),
+        &mut |frame| {
+            frames.push(frame);
+        },
+    );
+    let phases = stream_phases(&frames, ScrollStream::Gesture);
+    let count = |wanted: SmoothScrollPhase| phases.iter().filter(|p| **p == wanted).count();
+    assert_eq!(count(SmoothScrollPhase::Began), 2, "{phases:?}");
+    assert_eq!(count(SmoothScrollPhase::Ended), 2, "{phases:?}");
+    assert_eq!(phases.last(), Some(&SmoothScrollPhase::Ended));
+    assert_delta(cumulative(&frames), wheel(2.0, 0.0));
+    assert!(engine.active.is_empty());
+}

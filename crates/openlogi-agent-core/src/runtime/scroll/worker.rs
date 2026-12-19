@@ -15,7 +15,9 @@ use openlogi_core::config::{
 use openlogi_core::scroll::ScrollDelta;
 use tracing::warn;
 
-use super::{HidppWheel, MotionTuning, ScrollEngine, ScrollFrame, ScrollSource, WheelDelta};
+use super::{
+    HidppWheel, MotionTuning, ScrollEngine, ScrollFrame, ScrollSource, ScrollStream, WheelDelta,
+};
 use crate::runtime::{HidppSessionId, receive_command};
 
 /// OS-hook callbacks must fail open rather than wait for the worker.
@@ -48,6 +50,20 @@ impl ScrollPreferenceSnapshot {
             },
             distance_scale: WheelDelta::UNIT,
             preaccelerated,
+        }
+    }
+
+    /// The tuning of one input given smooth output. Without smoothing that
+    /// is only ever the gesture stream's: each tick lands in full on the next
+    /// frame.
+    fn smooth_tuning(self, input: &ScrollInput) -> MotionTuning {
+        if self.smooth_scroll {
+            MotionTuning {
+                distance_scale: input.distance_scale,
+                ..self.motion_tuning(&input.source)
+            }
+        } else {
+            MotionTuning::direct_gesture()
         }
     }
 }
@@ -182,10 +198,17 @@ enum ScrollOutputMode {
 }
 
 impl ScrollOutputMode {
-    /// Output for a diverted HID++ impulse under the given smoothing setting.
+    /// Output for a diverted HID++ impulse bound for `stream` under the given
+    /// smoothing setting. The gesture stream is always animated, so swipe
+    /// recognizers see one phased stream whether or not smoothing is on.
     /// `None` leaves the distance to direct, unphased wheel output.
-    fn hidpp(smoothing: bool, impulse: WheelDelta, at: Instant) -> Option<Self> {
-        if smoothing {
+    fn hidpp(
+        smoothing: bool,
+        stream: ScrollStream,
+        impulse: WheelDelta,
+        at: Instant,
+    ) -> Option<Self> {
+        if smoothing || stream == ScrollStream::Gesture {
             Some(Self::Smooth { at })
         } else if impulse.y == 0.0 {
             Some(Self::Phased { at })
@@ -198,6 +221,8 @@ impl ScrollOutputMode {
 struct ScrollInput {
     generation: u64,
     source: ScrollSource,
+    /// The application-visible stream the impulse joins.
+    stream: ScrollStream,
     impulse: WheelDelta,
     /// Per-axis sensitivity already applied to `impulse`, carried so the
     /// motion model can rate the wheel by its own distance.
@@ -230,7 +255,7 @@ impl ScrollInput {
             (
                 ScrollOutputMode::Smooth { at } | ScrollOutputMode::Phased { at },
                 ScrollSource::Hidpp(..),
-            ) => ScrollOutputMode::hidpp(smoothing, self.impulse, at)
+            ) => ScrollOutputMode::hidpp(smoothing, self.stream, self.impulse, at)
                 .unwrap_or(ScrollOutputMode::Direct),
             (
                 ScrollOutputMode::Smooth { at } | ScrollOutputMode::Phased { at },
@@ -353,18 +378,26 @@ impl ScrollInputHandle {
             x: 1.0,
             y: vertical_scale,
         };
-        self.try_enqueue(ScrollSource::current_hook(), scaled, distance_scale, output)
+        self.try_enqueue(
+            ScrollSource::current_hook(),
+            ScrollStream::Wheel,
+            scaled,
+            distance_scale,
+            output,
+        )
     }
 
-    /// Queue one impulse from a diverted wheel of an active HID++ session:
-    /// the thumb wheel, or the main wheel turned while a wheel-hold button is
-    /// held. Each `wheel` keeps motion of its own.
+    /// Queue one impulse from a diverted wheel of an active HID++ session,
+    /// bound for `stream`: the thumb wheel, or the main wheel turned while a
+    /// wheel-hold button is held. Each `wheel` keeps motion of its own.
     ///
-    /// With smoothing on the impulse is eased. With it off, a horizontal-only
-    /// impulse becomes a phased gesture, because AppKit's swipe recognizers
-    /// (e.g. Messages revealing timestamps) ignore horizontal scrolls that
-    /// carry no scroll phase. `sensitivity` is the wheel's own multiplier,
-    /// already applied to `delta`.
+    /// Gesture-stream input is always queued, since only the worker can own
+    /// its lifecycle; with smoothing off it lands direct, just phased.
+    /// Wheel-stream input is eased while smoothing is on. With it off, a
+    /// horizontal-only impulse becomes a phased gesture, because AppKit's
+    /// swipe recognizers (e.g. Messages revealing timestamps) ignore
+    /// horizontal scrolls that carry no scroll phase. `sensitivity` is the
+    /// wheel's own multiplier, already applied to `delta`.
     ///
     /// # Errors
     ///
@@ -379,6 +412,7 @@ impl ScrollInputHandle {
         &self,
         session: &HidppSessionId,
         wheel: HidppWheel,
+        stream: ScrollStream,
         delta: ScrollDelta,
         sensitivity: f64,
     ) -> Result<(), ScrollDelta> {
@@ -387,7 +421,7 @@ impl ScrollInputHandle {
         };
         let preferences = self.preferences.load();
         let Some(output) =
-            ScrollOutputMode::hidpp(preferences.smooth_scroll, impulse, Instant::now())
+            ScrollOutputMode::hidpp(preferences.smooth_scroll, stream, impulse, Instant::now())
         else {
             return Err(delta);
         };
@@ -398,13 +432,15 @@ impl ScrollInputHandle {
         let queued = self.accepting.load(Ordering::Acquire)
             && self.try_enqueue(
                 ScrollSource::Hidpp(session.clone(), wheel),
+                stream,
                 impulse,
                 distance_scale,
                 output,
             );
         match output {
             _ if queued => Ok(()),
-            ScrollOutputMode::Smooth { .. } => {
+            // An unsmoothed gesture tick would have landed unscaled.
+            ScrollOutputMode::Smooth { .. } if preferences.smooth_scroll => {
                 Err(impulse.scale(preferences.tuning.step.multiplier()).into())
             }
             _ => Err(delta),
@@ -444,6 +480,7 @@ impl ScrollInputHandle {
         let queued = self.accepting.load(Ordering::Acquire)
             && self.try_enqueue(
                 ScrollSource::Hidpp(session.clone(), HidppWheel::Main),
+                ScrollStream::Wheel,
                 scaled,
                 WheelDelta {
                     x: 1.0,
@@ -465,6 +502,7 @@ impl ScrollInputHandle {
     fn try_enqueue(
         &self,
         source: ScrollSource,
+        stream: ScrollStream,
         impulse: WheelDelta,
         distance_scale: WheelDelta,
         output: ScrollOutputMode,
@@ -472,6 +510,7 @@ impl ScrollInputHandle {
         let input = ScrollInput {
             generation: self.generation.load(Ordering::Acquire),
             source,
+            stream,
             impulse,
             distance_scale,
             output,
@@ -686,24 +725,30 @@ fn run_worker(
             // is also ignored above instead of recreating it.
             engine.cancel_all(emit_smooth);
         } else if toggled {
-            engine.cancel_all(emit_smooth);
+            // Gesture motions outlive the toggle: they only ever needed the
+            // worker for their lifecycle, not for the animation.
+            engine.cancel_wheel_stream(emit_smooth);
         }
 
         match command {
             Ok(ScrollCommand::Input(input)) if cancellations.accepts(&input) => {
                 match input.output_under(smoothing) {
                     ScrollOutputMode::Smooth { at } => {
-                        let tuning = MotionTuning {
-                            distance_scale: input.distance_scale,
-                            ..snapshot.motion_tuning(&input.source)
-                        };
+                        let tuning = snapshot.smooth_tuning(&input);
                         tracing::trace!(
                             x = input.impulse.x,
                             y = input.impulse.y,
                             queued_us = at.elapsed().as_micros(),
                             "smooth wheel impulse"
                         );
-                        engine.impulse(input.source, input.impulse, at, tuning, emit_smooth);
+                        engine.impulse_on(
+                            input.stream,
+                            input.source,
+                            input.impulse,
+                            at,
+                            tuning,
+                            emit_smooth,
+                        );
                     }
                     ScrollOutputMode::Eased {
                         at,
@@ -901,6 +946,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(3.0, 0.0),
                 3.0
             ),
@@ -927,6 +973,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(0.0, 2.0),
                 1.0
             ),
@@ -946,6 +993,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(2.0, 0.0),
                 1.0
             ),
@@ -955,6 +1003,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(0.0, 2.0),
                 1.0
             ),
@@ -965,6 +1014,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(2.0, 1.0),
                 1.0
             ),
@@ -1077,18 +1127,18 @@ mod tests {
             let preferences = Arc::new(ScrollPreferences::new(smoothing, sensitivity(14), tuning));
             let (input, receiver, _controls) = standalone_input(1, preferences);
             assert_eq!(
-                input.try_hidpp_scroll(&session, HidppWheel::Thumb, tick, 1.0),
+                input.try_hidpp_scroll(&session, HidppWheel::Thumb, ScrollStream::Wheel, tick, 1.0),
                 Ok(())
             );
             assert_eq!(
-                input.try_hidpp_scroll(&session, HidppWheel::Thumb, tick, 1.0),
+                input.try_hidpp_scroll(&session, HidppWheel::Thumb, ScrollStream::Wheel, tick, 1.0),
                 Err(handed_back),
                 "a full queue, smoothing {smoothing}"
             );
             queued_input(&receiver);
             input.accepting.store(false, Ordering::Release);
             assert_eq!(
-                input.try_hidpp_scroll(&session, HidppWheel::Thumb, tick, 1.0),
+                input.try_hidpp_scroll(&session, HidppWheel::Thumb, ScrollStream::Wheel, tick, 1.0),
                 Err(handed_back),
                 "a stopped runtime, smoothing {smoothing}"
             );
@@ -1191,7 +1241,13 @@ mod tests {
         let thumb_spin = |input: &ScrollInputHandle| {
             for _ in 0..12 {
                 assert_eq!(
-                    input.try_hidpp_scroll(&session, HidppWheel::Thumb, thumb_tick, 1.0),
+                    input.try_hidpp_scroll(
+                        &session,
+                        HidppWheel::Thumb,
+                        ScrollStream::Wheel,
+                        thumb_tick,
+                        1.0
+                    ),
                     Ok(())
                 );
             }
@@ -1237,6 +1293,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1246,6 +1303,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1287,6 +1345,7 @@ mod tests {
             runtime.input().try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1330,6 +1389,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1397,6 +1457,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1456,6 +1517,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1533,6 +1595,7 @@ mod tests {
         let input = |source: &ScrollSource, x, y, output| ScrollInput {
             generation: 0,
             source: source.clone(),
+            stream: ScrollStream::Wheel,
             impulse: WheelDelta { x, y },
             distance_scale: WheelDelta { x: 1.0, y: 1.0 },
             output,
@@ -1590,6 +1653,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(0.0, 2.0),
                 1.0
             ),
@@ -1652,6 +1716,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &session,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1694,6 +1759,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &cancelled,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(1.0, 0.0),
                 1.0
             ),
@@ -1703,6 +1769,7 @@ mod tests {
             input.try_hidpp_scroll(
                 &survivor,
                 HidppWheel::Thumb,
+                ScrollStream::Wheel,
                 ScrollDelta::wheel_ticks(0.0, 1.0),
                 1.0
             ),
@@ -1771,6 +1838,7 @@ mod tests {
         let input = |session: &HidppSessionId, generation| ScrollInput {
             generation,
             source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+            stream: ScrollStream::Wheel,
             impulse: WheelDelta { x: 0.0, y: 1.0 },
             distance_scale: WheelDelta::UNIT,
             output: ScrollOutputMode::Direct,
@@ -1827,6 +1895,7 @@ mod tests {
             .send(ScrollCommand::Input(ScrollInput {
                 generation: 1,
                 source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+                stream: ScrollStream::Wheel,
                 impulse: WheelDelta { x: 0.0, y: 1.0 },
                 distance_scale: WheelDelta::UNIT,
                 output: ScrollOutputMode::Smooth { at: Instant::now() },
@@ -1882,6 +1951,7 @@ mod tests {
             Ok(ScrollCommand::Input(ScrollInput {
                 generation,
                 source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+                stream: ScrollStream::Wheel,
                 impulse: WheelDelta { x: 0.0, y },
                 distance_scale: WheelDelta { x: 1.0, y: 1.0 },
                 output: ScrollOutputMode::Direct,
@@ -1969,6 +2039,7 @@ mod tests {
                     HidppSessionId::with_epoch("mouse-a", 7),
                     HidppWheel::Thumb,
                 ),
+                stream: ScrollStream::Wheel,
                 impulse: WheelDelta { x: scale, y: 0.0 },
                 distance_scale: WheelDelta { x: scale, y: scale },
                 output: ScrollOutputMode::Smooth { at: Instant::now() },
@@ -1992,6 +2063,136 @@ mod tests {
         drop(commands);
         drop(controls);
         worker.join().expect("worker exits cleanly");
+    }
+
+    /// The gesture stream needs the worker for its lifecycle, so its ticks
+    /// queue whatever the smoothing setting, vertical ones too. One refused
+    /// with smoothing off comes back unscaled: it would have landed whole.
+    #[test]
+    fn gesture_ticks_always_queue_and_hand_back_what_they_would_travel() {
+        let session = HidppSessionId::with_epoch("mouse-a", 7);
+        for tick in [
+            ScrollDelta::wheel_ticks(2.0, 0.0),
+            ScrollDelta::wheel_ticks(0.0, 2.0),
+        ] {
+            for (smoothing, handed_back) in [
+                (
+                    true,
+                    ScrollDelta::wheel_ticks(tick.x() * 3.0, tick.y() * 3.0),
+                ),
+                (false, tick),
+            ] {
+                let tuning = SmoothScrollTuning {
+                    step: SmoothScrollStep::try_new(3).expect("valid step"),
+                    ..neutral_tuning()
+                };
+                let preferences =
+                    Arc::new(ScrollPreferences::new(smoothing, sensitivity(14), tuning));
+                let (input, receiver, _controls) = standalone_input(1, preferences);
+                let post = || {
+                    input.try_hidpp_scroll(
+                        &session,
+                        HidppWheel::Thumb,
+                        ScrollStream::Gesture,
+                        tick,
+                        1.0,
+                    )
+                };
+                assert_eq!(post(), Ok(()), "{tick:?}, smoothing {smoothing}");
+                assert_eq!(
+                    post(),
+                    Err(handed_back),
+                    "a full queue, smoothing {smoothing}"
+                );
+                let queued = queued_input(&receiver);
+                assert_eq!(queued.stream, ScrollStream::Gesture);
+                assert!(matches!(queued.output, ScrollOutputMode::Smooth { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_gesture_input_stays_animated_across_a_smoothing_toggle() {
+        let at = Instant::now();
+        let input = |x, y| ScrollInput {
+            generation: 0,
+            source: ScrollSource::Hidpp(
+                HidppSessionId::with_epoch("mouse-a", 1),
+                HidppWheel::Thumb,
+            ),
+            stream: ScrollStream::Gesture,
+            impulse: WheelDelta { x, y },
+            distance_scale: WheelDelta { x: 1.0, y: 1.0 },
+            output: ScrollOutputMode::Smooth { at },
+        };
+        for (x, y) in [(1.0, 0.0), (0.0, 1.0)] {
+            for smoothing in [false, true] {
+                assert!(matches!(
+                    input(x, y).output_under(smoothing),
+                    ScrollOutputMode::Smooth { at: kept } if kept == at
+                ));
+            }
+        }
+    }
+
+    /// With smoothing off a gesture tick still goes through the worker: it
+    /// lands whole (no step) on the next frame, phased on the gesture stream,
+    /// and its stream ends only once the hold after it has lapsed.
+    #[test]
+    fn an_unsmoothed_gesture_tick_lands_whole_and_phased() {
+        let preferences = Arc::new(ScrollPreferences::new(
+            false,
+            sensitivity(14),
+            SmoothScrollTuning {
+                step: SmoothScrollStep::try_new(3).expect("valid step"),
+                ..neutral_tuning()
+            },
+        ));
+        let (frames, received) = mpsc::channel();
+        let mut runtime = ScrollRuntime::spawn_with(
+            preferences,
+            move |frame| {
+                frames
+                    .send(frame)
+                    .expect("test frame receiver remains open");
+            },
+            |_| panic!("a gesture tick is never direct output"),
+        )
+        .expect("spawn scroll worker");
+        let session = HidppSessionId::with_epoch("mouse-a", 1);
+        let sent = Instant::now();
+        assert_eq!(
+            runtime.input().try_hidpp_scroll(
+                &session,
+                HidppWheel::Thumb,
+                ScrollStream::Gesture,
+                ScrollDelta::wheel_ticks(2.0, 0.0),
+                1.0
+            ),
+            Ok(())
+        );
+        let mut output = Vec::new();
+        loop {
+            let frame = received
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the gesture reaches its end");
+            output.push(frame);
+            if frame.phase == openlogi_inject::SmoothScrollPhase::Ended {
+                break;
+            }
+        }
+        assert!(sent.elapsed() >= super::super::GESTURE_HOLD);
+        assert!(output.iter().all(|f| f.stream() == ScrollStream::Gesture));
+        assert_eq!(
+            output.iter().map(|f| f.phase).collect::<Vec<_>>(),
+            [
+                openlogi_inject::SmoothScrollPhase::Began,
+                openlogi_inject::SmoothScrollPhase::Ended
+            ]
+        );
+        let travelled: f64 = output.iter().map(|f| f.delta.x).sum();
+        assert!((travelled - 2.0).abs() < 1.0e-9, "travelled {travelled}");
+        runtime.shutdown();
     }
 
     #[test]

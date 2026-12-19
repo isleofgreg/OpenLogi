@@ -16,6 +16,12 @@
 //! so the page keeps moving after the coast ends while reports are still
 //! arriving. A finger stopping the wheel ends the motion at once.
 //! Off, the wheel eases exactly as any other wheel does.
+//!
+//! Output leaves through one of two application-visible streams
+//! ([`ScrollStream`]): the wheel stream every mouse wheel joins (phaseless,
+//! except for an unsmoothed horizontal wheel's phased gesture), and the phased
+//! gesture stream a diverted thumb wheel's scroll joins so its rolls read as
+//! trackpad swipes. Each stream keeps its own balanced lifecycle.
 
 mod free_spin;
 mod glide;
@@ -39,6 +45,19 @@ use self::reverse_lock::{Admit, ReverseLock};
 use self::velocity::Velocity;
 use crate::runtime::HidppSessionId;
 
+/// Which application-visible stream a source's distances join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollStream {
+    /// Wheel output: phaseless, so it scrolls everywhere a wheel does but
+    /// never starts a swipe, except for the phased gesture an unsmoothed
+    /// horizontal wheel opens.
+    Wheel,
+    /// Trackpad-style gesture output: a phased Began/Changed/Ended stream
+    /// that swipe actions recognise. Joined by the diverted thumb wheel's
+    /// scroll.
+    Gesture,
+}
+
 /// Duration of every crisp segment: momentum scrolling's notch steps.
 const CRISP_STEP_DURATION: Duration = Duration::from_millis(40);
 /// Output cadence. Position is evaluated from absolute time, so delayed wakes
@@ -49,6 +68,12 @@ const FRAME_PERIOD: Duration = Duration::from_millis(8);
 /// above the gap between ratchet ticks of a continuous spin and far below the
 /// pause between separate spins.
 const PHASED_IDLE: Duration = Duration::from_millis(120);
+/// How long a gesture-stream source stays open after its motion settles, so
+/// one roll of the thumb wheel is one gesture: the terminal phase waits for
+/// the wheel to actually stop rather than for each tick's own animation. The
+/// wheel's diverted reports arrive at most a few tens of milliseconds apart
+/// while it turns, so a gap this long is a released wheel.
+const GESTURE_HOLD: Duration = Duration::from_millis(150);
 /// A push repeats onto a glide only while it is still at least this fast,
 /// px/s; a push after the glide has faded is ordinary scrolling again.
 const REPEAT_MIN_SPEED: f64 = 400.0;
@@ -163,6 +188,33 @@ pub(crate) struct MotionTuning {
     pub(crate) preaccelerated: bool,
 }
 
+impl MotionTuning {
+    /// The gesture stream with smoothing off: each tick lands in full on the
+    /// next frame, unscaled and unaccelerated, and only the stream's hold
+    /// keeps the gesture open.
+    pub(crate) fn direct_gesture() -> Self {
+        Self {
+            step: 1.0,
+            duration: FRAME_PERIOD,
+            max_gain: 1.0,
+            distance_scale: WheelDelta::UNIT,
+            preaccelerated: false,
+        }
+    }
+}
+
+impl ScrollStream {
+    /// How long a source on this stream stays active after its last tick:
+    /// a gesture waits [`GESTURE_HOLD`] for the wheel to stop; the wheel
+    /// stream has no swipe to hold together.
+    fn hold(self) -> Duration {
+        match self {
+            Self::Wheel => Duration::ZERO,
+            Self::Gesture => GESTURE_HOLD,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WheelDelta {
     x: f64,
@@ -259,6 +311,9 @@ enum FrameKind {
     /// declares a trackpad gesture (rubber-band overscroll, and WebKit gesture
     /// latching that starves sites scrolling from JS wheel handlers).
     Glide,
+    /// A frame of the thumb wheel's gesture stream ([`ScrollStream::Gesture`]):
+    /// phased, and posted as a trackpad swipe.
+    Gesture,
 }
 
 /// What a frame's `delta` counts.
@@ -283,6 +338,29 @@ impl ScrollFrame {
                 FrameKind::Eased
             },
             unit: FrameUnit::Ticks,
+        }
+    }
+
+    /// A frame of `stream`'s balanced lifecycle.
+    fn on(stream: ScrollStream, delta: WheelDelta, phase: SmoothScrollPhase, phased: bool) -> Self {
+        match stream {
+            ScrollStream::Wheel => Self::new(delta, phase, phased),
+            ScrollStream::Gesture => Self {
+                delta,
+                phase,
+                kind: FrameKind::Gesture,
+                unit: FrameUnit::Ticks,
+            },
+        }
+    }
+
+    /// The application-visible stream the frame belongs to.
+    #[cfg(test)]
+    fn stream(&self) -> ScrollStream {
+        if self.kind == FrameKind::Gesture {
+            ScrollStream::Gesture
+        } else {
+            ScrollStream::Wheel
         }
     }
 
@@ -325,9 +403,16 @@ impl ScrollFrame {
     }
 
     fn post(self) {
-        if self.kind == FrameKind::Phased {
-            openlogi_inject::post_phased_scroll(self.delta.into(), self.phase);
-            return;
+        match self.kind {
+            FrameKind::Phased => {
+                openlogi_inject::post_phased_scroll(self.delta.into(), self.phase);
+                return;
+            }
+            FrameKind::Gesture => {
+                openlogi_inject::post_gesture_scroll(self.delta.into(), self.phase);
+                return;
+            }
+            FrameKind::Eased | FrameKind::Glide => {}
         }
         let delta = match self.unit {
             FrameUnit::Ticks => self.delta.into(),
@@ -635,9 +720,14 @@ enum MotionShape {
 }
 
 /// A source exists in the state map only while it still has distance to
-/// deliver.
+/// deliver or, on the gesture stream, while its hold keeps the gesture open.
 struct ActiveMotion {
+    /// The stream this source's distances join, fixed when it starts moving.
+    stream: ScrollStream,
     shape: MotionShape,
+    /// Arrival of the most recent tick, from which the stream's hold is
+    /// measured.
+    last_tick_at: Instant,
     emitted: WheelDelta,
     next_frame: Instant,
     /// Trailing [`ACCEL_WINDOW`] of accepted pulse ticks — `(arrival,
@@ -648,18 +738,21 @@ struct ActiveMotion {
 }
 
 impl ActiveMotion {
-    fn idle(shape: MotionShape, at: Instant) -> Self {
+    fn idle(stream: ScrollStream, shape: MotionShape, at: Instant) -> Self {
         Self {
+            stream,
             shape,
+            last_tick_at: at,
             emitted: WheelDelta::ZERO,
             next_frame: at + FRAME_PERIOD,
             recent_ticks: VecDeque::new(),
         }
     }
 
-    /// A smoothed wheel's first tick.
-    fn eased(impulse: WheelDelta, at: Instant, tuning: MotionTuning) -> Self {
+    /// A smoothed wheel's first tick, bound for `stream`.
+    fn eased(stream: ScrollStream, impulse: WheelDelta, at: Instant, tuning: MotionTuning) -> Self {
         let mut motion = Self::idle(
+            stream,
             MotionShape::Pulses {
                 pulses: Vec::new(),
                 settled: WheelDelta::ZERO,
@@ -681,6 +774,7 @@ impl ActiveMotion {
     /// A momentum wheel's first crisp step.
     fn crisp(impulse: WheelDelta, at: Instant) -> Self {
         Self::idle(
+            ScrollStream::Wheel,
             MotionShape::Crisp(CrispSegment {
                 from: WheelDelta::ZERO,
                 target: impulse,
@@ -745,6 +839,7 @@ impl ActiveMotion {
     /// becomes one pulse carrying its remaining distance, so the switch
     /// neither jumps nor loses distance.
     fn add_tick(&mut self, impulse: WheelDelta, at: Instant, tuning: MotionTuning) -> MotionUpdate {
+        self.last_tick_at = at;
         if let MotionShape::Crisp(segment) = &self.shape {
             let position = segment.position_at(at);
             let remaining = segment.target.minus(position);
@@ -809,6 +904,7 @@ impl ActiveMotion {
         let position = self.position_at(at);
         let target = self.target().plus(impulse);
         let delta = self.delta_to(position);
+        self.last_tick_at = at;
         if target == position {
             return MotionUpdate::Finished(delta);
         }
@@ -827,11 +923,17 @@ impl ActiveMotion {
     fn advance(&mut self, at: Instant) -> MotionUpdate {
         let update = self.evaluate(at);
         if !update.is_finished() {
-            while self.next_frame <= at {
-                self.next_frame += FRAME_PERIOD;
-            }
-            if let Some(ends_at) = self.ends_at() {
-                self.next_frame = self.next_frame.min(ends_at);
+            if self.moving_until().is_none() {
+                // Settled inside the stream's hold: nothing moves until the
+                // hold lapses or another tick arrives.
+                self.next_frame = self.held_until();
+            } else {
+                while self.next_frame <= at {
+                    self.next_frame += FRAME_PERIOD;
+                }
+                if let Some(ends_at) = self.ends_at() {
+                    self.next_frame = self.next_frame.min(ends_at);
+                }
             }
         }
         update
@@ -840,11 +942,17 @@ impl ActiveMotion {
     fn evaluate(&mut self, at: Instant) -> MotionUpdate {
         let position = self.position_at(at);
         let delta = self.delta_to(position);
-        if self.prune(at) {
+        if self.prune(at) && at >= self.held_until() {
             MotionUpdate::Finished(delta)
         } else {
             MotionUpdate::Active(delta)
         }
+    }
+
+    /// When the stream's hold after the last tick lapses; the last tick
+    /// itself on the wheel stream, which holds nothing back.
+    fn held_until(&self) -> Instant {
+        self.last_tick_at + self.stream.hold()
     }
 
     fn position_at(&self, at: Instant) -> WheelDelta {
@@ -888,7 +996,15 @@ impl ActiveMotion {
         self.ends_at().is_none_or(|ends_at| at >= ends_at)
     }
 
+    /// When the source can finish: its motion's end or the stream's hold,
+    /// whichever is later; `None` while it has neither left.
     fn ends_at(&self) -> Option<Instant> {
+        let held_until = (!self.stream.hold().is_zero()).then(|| self.held_until());
+        self.moving_until().max(held_until)
+    }
+
+    /// When the motion itself comes to rest; `None` once it has.
+    fn moving_until(&self) -> Option<Instant> {
         match &self.shape {
             MotionShape::Pulses { pulses, .. } => pulses.iter().map(Pulse::ends_at).max(),
             MotionShape::Crisp(segment) => Some(segment.ends_at()),
@@ -915,88 +1031,99 @@ impl MotionUpdate {
     }
 }
 
-/// The one phase stream visible to the foreground application. Source-local
+/// One phase stream visible to the foreground application. Source-local
 /// motions may overlap, but Core Graphics has no source identity with which to
-/// pair multiple synthetic gestures; all distances therefore share this single
-/// balanced lifecycle.
+/// pair multiple synthetic gestures; all distances bound for one
+/// [`ScrollStream`] therefore share that stream's single balanced lifecycle.
 ///
-/// Whoever opens the stream decides whether it is a phased gesture (`phased`
-/// on the opening frame), and every frame up to its end keeps that choice, so
-/// the application never sees a gesture that changes kind half-way.
-#[derive(Default)]
-enum OutputStream {
-    #[default]
-    Idle,
-    Active {
-        phased: bool,
-    },
+/// Whoever opens the wheel stream decides whether it is a phased gesture
+/// (`phased` on the opening frame), and every frame up to its end keeps that
+/// choice, so the application never sees a gesture that changes kind
+/// half-way. The gesture stream is always phased.
+struct OutputStream {
+    stream: ScrollStream,
+    /// `Some(phased)` while the stream is open.
+    open: Option<bool>,
 }
 
 impl OutputStream {
+    const fn new(stream: ScrollStream) -> Self {
+        Self { stream, open: None }
+    }
+
+    fn frame(&self, delta: WheelDelta, phase: SmoothScrollPhase, phased: bool) -> ScrollFrame {
+        ScrollFrame::on(self.stream, delta, phase, phased)
+    }
+
     fn progress(&mut self, delta: WheelDelta, phased: bool, emit: &mut impl FnMut(ScrollFrame)) {
         if delta.is_zero() {
             return;
         }
-        let (phase, phased) = match *self {
-            Self::Idle => {
-                *self = Self::Active { phased };
-                (SmoothScrollPhase::Began, phased)
-            }
-            Self::Active { phased } => (SmoothScrollPhase::Changed, phased),
+        let phase = if self.open.is_some() {
+            SmoothScrollPhase::Changed
+        } else {
+            SmoothScrollPhase::Began
         };
-        emit(ScrollFrame::new(delta, phase, phased));
+        let phased = *self.open.get_or_insert(phased);
+        emit(self.frame(delta, phase, phased));
     }
 
     fn finish(&mut self, delta: WheelDelta, phased: bool, emit: &mut impl FnMut(ScrollFrame)) {
-        match *self {
-            Self::Idle if !delta.is_zero() => {
-                emit(ScrollFrame::new(delta, SmoothScrollPhase::Began, phased));
-                emit(ScrollFrame::new(
-                    WheelDelta::ZERO,
-                    SmoothScrollPhase::Ended,
-                    phased,
-                ));
+        match self.open.take() {
+            Some(phased) => emit(self.frame(delta, SmoothScrollPhase::Ended, phased)),
+            None if !delta.is_zero() => {
+                emit(self.frame(delta, SmoothScrollPhase::Began, phased));
+                emit(self.frame(WheelDelta::ZERO, SmoothScrollPhase::Ended, phased));
             }
-            Self::Active { phased } => {
-                emit(ScrollFrame::new(delta, SmoothScrollPhase::Ended, phased));
-            }
-            Self::Idle => {}
+            None => {}
         }
-        *self = Self::Idle;
     }
 
     fn cancel(&mut self, emit: &mut impl FnMut(ScrollFrame)) {
-        if let Self::Active { phased } = *self {
-            emit(ScrollFrame::new(
-                WheelDelta::ZERO,
-                SmoothScrollPhase::Cancelled,
-                phased,
-            ));
+        if let Some(phased) = self.open.take() {
+            emit(self.frame(WheelDelta::ZERO, SmoothScrollPhase::Cancelled, phased));
         }
-        *self = Self::Idle;
     }
 }
 
 /// Pure per-source state machine. Absence from the map represents idle, so an
-/// idle source cannot accidentally retain a target or scheduled deadline. All
-/// source-local distances feed one application-visible [`OutputStream`].
-#[derive(Default)]
+/// idle source cannot accidentally retain a target or scheduled deadline. Each
+/// source-local motion feeds the application-visible [`OutputStream`] of the
+/// [`ScrollStream`] it started on.
 struct ScrollEngine {
     active: HashMap<ScrollSource, ActiveMotion>,
-    /// Sources inside an unsmoothed phased gesture, each with the instant its
-    /// idle window closes. Disjoint from `active`: smoothing on or off decides
-    /// which map a source can enter, and a preference change cancels both.
+    /// Wheel-stream sources inside an unsmoothed phased gesture, each with the
+    /// instant its idle window closes. Disjoint from the wheel stream's
+    /// `active` motions: smoothing on or off decides which map a wheel source
+    /// can enter, and a preference change cancels both.
     phased: HashMap<ScrollSource, Instant>,
     /// Reversal state of pre-accelerated sources; outlives `active` entries
     /// (see [`SourceCooldown`]).
     cooldowns: HashMap<ScrollSource, SourceCooldown>,
+    /// The wheel stream's lifecycle ([`ScrollStream::Wheel`]).
     output: OutputStream,
+    /// The thumb wheel's gesture lifecycle ([`ScrollStream::Gesture`]).
+    gesture_output: OutputStream,
     /// Smoothed main wheels under momentum scrolling, each with its device's
     /// settings, its free-spin detector and, while it glides, its glide.
     wheels: HashMap<ScrollSource, WheelState>,
     /// Keep Windows wheel output tied to physical reports. The glide tracks
     /// the boost without posting a second stream of fractional wheel events.
     report_driven_momentum: bool,
+}
+
+impl Default for ScrollEngine {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            phased: HashMap::new(),
+            cooldowns: HashMap::new(),
+            output: OutputStream::new(ScrollStream::Wheel),
+            gesture_output: OutputStream::new(ScrollStream::Gesture),
+            wheels: HashMap::new(),
+            report_driven_momentum: false,
+        }
+    }
 }
 
 /// One smoothed main wheel's momentum-scrolling state.
@@ -1435,23 +1562,32 @@ impl ScrollEngine {
         }
     }
 
-    /// Drop `source`'s eased motion unfinished, cancelling the shared stream
-    /// if nothing on it is left moving.
+    /// Drop `source`'s eased motion unfinished, cancelling its stream if
+    /// nothing on it is left moving.
     fn drop_motion(&mut self, source: &ScrollSource, emit: &mut impl FnMut(ScrollFrame)) {
-        if self.active.remove(source).is_some() && self.stream_idle() {
-            self.output.cancel(emit);
+        if let Some(motion) = self.active.remove(source)
+            && self.stream_idle(motion.stream)
+        {
+            self.output_for(motion.stream).cancel(emit);
         }
     }
 
-    /// Whether nothing on the shared output stream is moving: no phased
-    /// gesture, and no eased motion but momentum scrolling's smoothed
-    /// wheels, whose steps stay off the stream ([`ScrollFrame::step`]).
-    fn stream_idle(&self) -> bool {
-        self.phased.is_empty()
-            && self
-                .active
-                .keys()
-                .all(|source| self.pixels_for(source).is_some())
+    /// Whether nothing on `stream` is moving. On the wheel stream: no phased
+    /// gesture, and no eased motion but momentum scrolling's smoothed wheels,
+    /// whose steps stay off the stream ([`ScrollFrame::step`]). On the
+    /// gesture stream: no motion, held ones included.
+    fn stream_idle(&self, stream: ScrollStream) -> bool {
+        (stream == ScrollStream::Gesture || self.phased.is_empty())
+            && self.active.iter().all(|(source, motion)| {
+                motion.stream != stream || self.pixels_for(source).is_some()
+            })
+    }
+
+    fn output_for(&mut self, stream: ScrollStream) -> &mut OutputStream {
+        match stream {
+            ScrollStream::Wheel => &mut self.output,
+            ScrollStream::Gesture => &mut self.gesture_output,
+        }
     }
 
     /// Emit and retarget due wheel frames, ending motion on a finger stop.
@@ -1502,6 +1638,7 @@ impl ScrollEngine {
         }
     }
 
+    /// One smoothed impulse on the wheel stream.
     fn impulse(
         &mut self,
         source: ScrollSource,
@@ -1510,12 +1647,39 @@ impl ScrollEngine {
         tuning: MotionTuning,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
+        self.impulse_on(ScrollStream::Wheel, source, impulse, at, tuning, emit);
+    }
+
+    /// One smoothed impulse bound for `stream`. A source changing streams
+    /// (the gesture preference changed under a live session) closes its old
+    /// lifecycle before it opens the new one.
+    fn impulse_on(
+        &mut self,
+        stream: ScrollStream,
+        source: ScrollSource,
+        impulse: WheelDelta,
+        at: Instant,
+        tuning: MotionTuning,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) {
+        let switching = self
+            .active
+            .get(&source)
+            .is_some_and(|motion| motion.stream != stream)
+            || (stream == ScrollStream::Gesture && self.phased.contains_key(&source));
+        if switching {
+            self.cancel_source(&source, emit);
+        }
         let impulse = self.cooled(&source, impulse, at, tuning);
         let pixels = self.pixels_for(&source);
         // Momentum scrolling's wheel steps crisply; every other wheel eases
         // through the pulse model.
         let crisp = pixels.is_some();
-        if crisp
+        // A motion that already ended while this tick waited in the queue is
+        // finished first, so the tick starts a motion (and, on the gesture
+        // stream, a gesture) of its own rather than reviving the old one
+        // without its terminal phase.
+        if (crisp || stream == ScrollStream::Gesture)
             && self
                 .active
                 .get(&source)
@@ -1523,7 +1687,7 @@ impl ScrollEngine {
             && let Some(mut completed) = self.active.remove(&source)
         {
             let update = completed.advance(at);
-            self.emit_update(update, pixels, emit);
+            self.emit_update(completed.stream, update, pixels, emit);
         }
 
         let update = match self.active.entry(source) {
@@ -1543,13 +1707,13 @@ impl ScrollEngine {
                 entry.insert(if crisp {
                     ActiveMotion::crisp(impulse, at)
                 } else {
-                    ActiveMotion::eased(impulse, at, tuning)
+                    ActiveMotion::eased(stream, impulse, at, tuning)
                 });
                 None
             }
         };
         if let Some(update) = update {
-            self.emit_update(update, pixels, emit);
+            self.emit_update(stream, update, pixels, emit);
         }
     }
 
@@ -1562,6 +1726,15 @@ impl ScrollEngine {
         at: Instant,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
+        // A wheel-stream phased tick from a source still holding a gesture
+        // (the gesture preference was just switched off) ends that first.
+        if self
+            .active
+            .get(&source)
+            .is_some_and(|motion| motion.stream == ScrollStream::Gesture)
+        {
+            self.cancel_source(&source, emit);
+        }
         self.end_idle_phased(at, emit);
         self.output.progress(impulse, true, emit);
         self.phased.insert(source, at + PHASED_IDLE);
@@ -1619,10 +1792,10 @@ impl ScrollEngine {
             .map(|(source, _)| source.clone())
             .collect();
         for source in due {
-            let Some(update) = self
+            let Some((stream, update)) = self
                 .active
                 .get_mut(&source)
-                .map(|motion| motion.advance(at))
+                .map(|motion| (motion.stream, motion.advance(at)))
             else {
                 continue;
             };
@@ -1630,7 +1803,7 @@ impl ScrollEngine {
                 self.active.remove(&source);
             }
             let pixels = self.pixels_for(&source);
-            self.emit_update(update, pixels, emit);
+            self.emit_update(stream, update, pixels, emit);
         }
     }
 
@@ -1639,7 +1812,7 @@ impl ScrollEngine {
     fn end_idle_phased(&mut self, at: Instant, emit: &mut impl FnMut(ScrollFrame)) {
         let before = self.phased.len();
         self.phased.retain(|_, deadline| *deadline > at);
-        if self.phased.len() != before && self.stream_idle() {
+        if self.phased.len() != before && self.stream_idle(ScrollStream::Wheel) {
             self.output.finish(WheelDelta::ZERO, true, emit);
         }
     }
@@ -1674,13 +1847,40 @@ impl ScrollEngine {
     ) {
         self.wheels.retain(|source, _| !cancelled(source));
         self.cooldowns.retain(|source, _| !cancelled(source));
-        let before = (self.active.len(), self.phased.len());
-        self.active.retain(|source, _| !cancelled(source));
+        let phased_before = self.phased.len();
         self.phased.retain(|source, _| !cancelled(source));
-        let removed = (self.active.len(), self.phased.len()) != before;
-        if removed && self.stream_idle() {
-            self.output.cancel(emit);
+        let mut removed_wheel = self.phased.len() != phased_before;
+        let mut removed_gesture = false;
+        self.active.retain(|source, motion| {
+            let keep = !cancelled(source);
+            if !keep {
+                match motion.stream {
+                    ScrollStream::Wheel => removed_wheel = true,
+                    ScrollStream::Gesture => removed_gesture = true,
+                }
+            }
+            keep
+        });
+        for (stream, removed) in [
+            (ScrollStream::Wheel, removed_wheel),
+            (ScrollStream::Gesture, removed_gesture),
+        ] {
+            if removed && self.stream_idle(stream) {
+                self.output_for(stream).cancel(emit);
+            }
         }
+    }
+
+    /// Cancel everything on the wheel stream, momentum state included, and
+    /// leave the gesture stream running: a smoothing toggle re-times wheel
+    /// output, but a gesture only ever needed the worker for its lifecycle.
+    fn cancel_wheel_stream(&mut self, emit: &mut impl FnMut(ScrollFrame)) {
+        self.wheels.clear();
+        self.cooldowns.clear();
+        self.phased.clear();
+        self.active
+            .retain(|_, motion| motion.stream == ScrollStream::Gesture);
+        self.output.cancel(emit);
     }
 
     fn cancel_all(&mut self, emit: &mut impl FnMut(ScrollFrame)) {
@@ -1689,10 +1889,12 @@ impl ScrollEngine {
         self.active.clear();
         self.phased.clear();
         self.output.cancel(emit);
+        self.gesture_output.cancel(emit);
     }
 
     fn emit_update(
         &mut self,
+        stream: ScrollStream,
         update: MotionUpdate,
         pixels: Option<f64>,
         emit: &mut impl FnMut(ScrollFrame),
@@ -1706,12 +1908,13 @@ impl ScrollEngine {
         }
         match update {
             // A phased gesture still open (after a smoothing toggle) owns the
-            // stream's end, so a motion finishing under it only progresses it.
-            MotionUpdate::Finished(delta) if self.stream_idle() => {
-                self.output.finish(delta, false, emit);
+            // wheel stream's end, so a motion finishing under it only
+            // progresses it.
+            MotionUpdate::Finished(delta) if self.stream_idle(stream) => {
+                self.output_for(stream).finish(delta, false, emit);
             }
             MotionUpdate::Active(delta) | MotionUpdate::Finished(delta) => {
-                self.output.progress(delta, false, emit);
+                self.output_for(stream).progress(delta, false, emit);
             }
         }
     }

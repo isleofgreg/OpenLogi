@@ -70,6 +70,9 @@ pub struct DispatchPlan {
     /// This device's effective thumb-wheel sensitivity (device override or the
     /// app-wide default).
     pub thumbwheel_sensitivity: ThumbwheelSensitivity,
+    /// Whether the thumb wheel's re-synthesised scroll joins the phased
+    /// gesture stream (the app-wide preference) or the wheel stream.
+    pub thumbwheel_gesture_scroll: bool,
     /// Whether this device's wheel scrolls inverted, so the scrolling the
     /// agent posts for it — a wheel-hold button's horizontal scroll, and the
     /// diverted smooth wheel, whose native invert bit has no effect — follows
@@ -442,6 +445,7 @@ pub fn plan_for_device(
             gesture_bindings,
             side_gesture_bindings,
             thumbwheel_sensitivity,
+            thumbwheel_gesture_scroll: config.app_settings.thumbwheel_gesture_scroll,
             invert_wheel: false,
             momentum: config.momentum_scrolling(config_key),
             pointer: None,

@@ -18,6 +18,8 @@ static SMOOTH_SCROLL_QUANTIZER: LazyLock<Mutex<ScrollQuantizer>> =
     LazyLock::new(|| Mutex::new(ScrollQuantizer::default()));
 static WHEEL_TICK_QUANTIZER: LazyLock<Mutex<ScrollQuantizer>> =
     LazyLock::new(|| Mutex::new(ScrollQuantizer::default()));
+static GESTURE_OUTPUT: LazyLock<Mutex<GestureOutput>> =
+    LazyLock::new(|| Mutex::new(GestureOutput::default()));
 
 const POINTS_PER_LINE: i32 = 10;
 
@@ -232,6 +234,78 @@ fn post_continuous_scroll(delta: ScrollDelta, phase: Option<SmoothScrollPhase>) 
     }
     if let Some(event) = continuous_scroll_event(delta, phase) {
         post_wheel_event(&event, phase);
+    }
+}
+
+/// Post one frame of the thumb wheel's gesture stream: always pixels, always
+/// phased, on a quantizer of its own so the wheel stream's residual never
+/// leaks into a swipe.
+pub(in crate::inject) fn post_gesture_scroll(delta: ScrollDelta, phase: SmoothScrollPhase) {
+    let Ok(mut output) = GESTURE_OUTPUT.lock() else {
+        tracing::warn!("macOS gesture-scroll output mutex poisoned");
+        return;
+    };
+    let frames = output.frames(delta, phase);
+    drop(output);
+    for (delta, phase) in frames.into_iter().flatten() {
+        if let Some(event) = continuous_scroll_event(delta, Some(phase)) {
+            post_wheel_event(&event, Some(phase));
+        }
+    }
+}
+
+/// The gesture stream's OS-visible state: the fractional pixel residual and
+/// whether a phased gesture is open at the OS. The engine's lifecycle is
+/// balanced in wheel units, but quantization can round its first frames to
+/// nothing, so the OS-visible gesture opens on the first frame that posts a
+/// distance and closes on the engine's terminal frame, distance or not.
+#[derive(Default)]
+struct GestureOutput {
+    quantizer: ScrollQuantizer,
+    open: bool,
+}
+
+impl GestureOutput {
+    /// The events one engine frame becomes, in posting order.
+    fn frames(
+        &mut self,
+        delta: ScrollDelta,
+        phase: SmoothScrollPhase,
+    ) -> [Option<(QuantizedScroll, SmoothScrollPhase)>; 2] {
+        let quantized = self
+            .quantizer
+            .quantize(frame_distance(delta, Some(phase)), 1.0);
+        let moved = quantized != QuantizedScroll::default();
+        match phase {
+            SmoothScrollPhase::Began | SmoothScrollPhase::Changed => {
+                if !moved {
+                    return [None, None];
+                }
+                let phase = if std::mem::replace(&mut self.open, true) {
+                    SmoothScrollPhase::Changed
+                } else {
+                    SmoothScrollPhase::Began
+                };
+                [Some((quantized, phase)), None]
+            }
+            SmoothScrollPhase::Ended | SmoothScrollPhase::Cancelled => {
+                // A gesture's residual dies with it: the next one starts
+                // exact.
+                let was_open = std::mem::take(self).open;
+                if was_open {
+                    [Some((quantized, phase)), None]
+                } else if moved && phase == SmoothScrollPhase::Ended {
+                    // Every earlier frame was sub-pixel: open and close on
+                    // the distance they added up to.
+                    [
+                        Some((quantized, SmoothScrollPhase::Began)),
+                        Some((QuantizedScroll::default(), SmoothScrollPhase::Ended)),
+                    ]
+                } else {
+                    [None, None]
+                }
+            }
+        }
     }
 }
 
@@ -475,6 +549,57 @@ mod tests {
         assert_eq!(
             phased.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
             crate::SYNTHETIC_EVENT_USER_DATA
+        );
+    }
+
+    fn gesture_frames(
+        output: &mut GestureOutput,
+        frames: &[(f64, SmoothScrollPhase)],
+    ) -> Vec<(i32, SmoothScrollPhase)> {
+        frames
+            .iter()
+            .flat_map(|&(x, phase)| output.frames(ScrollDelta::wheel_ticks(x, 0.0), phase))
+            .flatten()
+            .map(|(delta, phase)| (delta.x, phase))
+            .collect()
+    }
+
+    /// The OS-visible gesture opens on the first frame that quantizes to a
+    /// pixel, not on the engine's sub-pixel Began, and the terminal frame is
+    /// always posted once it is open, even at zero distance.
+    #[test]
+    fn gesture_opens_on_the_first_pixel_and_always_closes() {
+        use SmoothScrollPhase::{Began, Cancelled, Changed, Ended};
+        let mut output = GestureOutput::default();
+        assert_eq!(
+            gesture_frames(
+                &mut output,
+                &[(0.02, Began), (0.02, Changed), (0.1, Changed), (0.0, Ended)]
+            ),
+            [(1, Began), (0, Ended)],
+            "0.2 px and 0.4 px post nothing; 1.4 px opens; Ended closes at zero"
+        );
+        assert!(!output.open);
+
+        // The residual died with the last gesture: 0.04 lines (0.4 px) alone
+        // stays sub-pixel, and an Ended reached without any posted distance
+        // posts nothing.
+        assert!(gesture_frames(&mut output, &[(0.04, Began), (0.0, Ended)]).is_empty());
+
+        // A cancelled gesture closes with Cancelled.
+        assert_eq!(
+            gesture_frames(&mut output, &[(0.3, Began), (0.0, Cancelled)]),
+            [(3, Began), (0, Cancelled)]
+        );
+
+        // Sub-pixel frames whose sum reaches a pixel only at Ended open and
+        // close on that pixel rather than dropping it.
+        assert_eq!(
+            gesture_frames(
+                &mut output,
+                &[(0.02, Began), (0.02, Changed), (0.05, Ended)]
+            ),
+            [(1, Began), (0, Ended)]
         );
     }
 

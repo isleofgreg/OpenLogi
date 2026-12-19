@@ -51,6 +51,13 @@ pub(super) fn general_page(
             ThumbwheelSensitivity::MAX,
             ThumbwheelSensitivity::DEFAULT,
         ));
+    // Only macOS carries a scroll phase, the thing that makes the thumb
+    // wheel's output a swipe, so only macOS shows the switch.
+    let group = if cfg!(target_os = "macos") {
+        group.item(thumbwheel_gesture_scroll_item())
+    } else {
+        group
+    };
     // Only macOS animates a desktop switch, so only macOS shows the switch.
     // `cfg!` keeps the item and its setter compiled, and used, everywhere.
     let group = if cfg!(target_os = "macos") {
@@ -161,6 +168,20 @@ fn smooth_scrolling_item() -> SettingItem {
         ),
     )
     .description(tr!("pointer.smooth_scrolling_description"))
+}
+
+/// The switch for the thumb wheel's trackpad-style gesture scrolling.
+fn thumbwheel_gesture_scroll_item() -> SettingItem {
+    SettingItem::new(
+        tr!("pointer.thumb_wheel_swipes"),
+        SettingField::switch(
+            |cx| AppState::try_read(cx).is_some_and(|s| s.app_settings().thumbwheel_gesture_scroll),
+            |enabled, cx| {
+                AppState::apply(cx, |state| state.commit_thumbwheel_gesture_scroll(enabled));
+            },
+        ),
+    )
+    .description(tr!("pointer.thumb_wheel_swipes_description"))
 }
 
 /// The switch for the Previous/Next Desktop slide.

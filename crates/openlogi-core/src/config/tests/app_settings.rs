@@ -266,6 +266,33 @@ fn desktop_switches_slide_unless_turned_off() {
 }
 
 #[test]
+fn the_thumb_wheel_scrolls_as_a_gesture_unless_turned_off() {
+    assert!(Config::default().app_settings.thumbwheel_gesture_scroll);
+
+    let predating: Config = toml::from_str(
+        r"
+            schema_version = 9
+            [app_settings]
+            lock_key_notifications = false
+        ",
+    )
+    .expect("config predating the thumb-wheel gesture setting loads");
+    assert!(predating.app_settings.thumbwheel_gesture_scroll);
+
+    for enabled in [true, false] {
+        let explicit: Config = toml::from_str(&format!(
+            "schema_version = 9\n[app_settings]\nthumbwheel_gesture_scroll = {enabled}\n"
+        ))
+        .expect("an explicit thumb-wheel gesture setting loads");
+        assert_eq!(explicit.app_settings.thumbwheel_gesture_scroll, enabled);
+    }
+
+    let mut cfg = Config::default();
+    cfg.app_settings.thumbwheel_gesture_scroll = false;
+    assert!(!write_and_read(&cfg).app_settings.thumbwheel_gesture_scroll);
+}
+
+#[test]
 fn a_config_without_an_update_channel_writes_back_unchanged() {
     let mut cfg = Config::default();
     cfg.app_settings.check_for_updates = true;
